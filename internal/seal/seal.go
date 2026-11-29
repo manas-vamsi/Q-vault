@@ -8,6 +8,7 @@ import (
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha512"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,25 +25,39 @@ import (
 	"github.com/cloudflare/circl/sign/slhdsa"
 	"github.com/manas-vamsi/Q-vault/internal/merkle"
 	"github.com/manas-vamsi/Q-vault/internal/pdfcheck"
+	"github.com/manas-vamsi/Q-vault/internal/tsa"
 )
 
 const (
 	// Context is bound into both signatures so they can't be reused elsewhere.
-	Context     = "qvault-seal/v1"
+	Context     = "qvault-seal/v2"
 	proofFormat = "qvault-proof/v2"
 	leafDomain  = "qvault-leaf/v2\n"
 	ProofExt    = ".qvproof"
 )
 
-// Seal is the signed statement over one batch.
-// ponytail: SealedAt is the sealer's own clock; RFC 3161 TSA comes later.
+// Seal is the signed statement over one batch. SealedAt is the sealer's own
+// clock; TSAToken (optional) is an RFC 3161 timestamp over SHA-384(Root) from
+// an outside Time-Stamp Authority, and its hash is covered by both signatures.
 type Seal struct {
 	Root      []byte `json:"root"`
 	Leaves    int    `json:"leaves"`
 	SealedAt  string `json:"sealed_at"`
+	TSAToken  []byte `json:"rfc3161_token,omitempty"`
 	SLHParam  string `json:"slhdsa_param"`
 	MLDSA87   []byte `json:"mldsa87_sig"`
 	SLHDSASig []byte `json:"slhdsa_sig"`
+}
+
+// Stamper gets an RFC 3161 timestamp token over SHA-384(data).
+type Stamper interface {
+	Stamp(ctx context.Context, data []byte) ([]byte, error)
+}
+
+// Options controls optional steps of SealDir. Nil fields are skipped.
+type Options struct {
+	PDF PDFChecker // check existing PDF signatures first
+	TSA Stamper    // add a trusted timestamp
 }
 
 // Proof lets anyone check one file against a seal, offline. Validation (the
@@ -70,7 +85,11 @@ type Sealed struct {
 }
 
 func (s *Seal) statement() []byte {
-	return []byte(fmt.Sprintf("%s\n%x\n%d\n%s\n", Context, s.Root, s.Leaves, s.SealedAt))
+	token := "none"
+	if len(s.TSAToken) > 0 {
+		token = fmt.Sprintf("%x", sha512.Sum384(s.TSAToken))
+	}
+	return []byte(fmt.Sprintf("%s\n%x\n%d\n%s\n%s\n", Context, s.Root, s.Leaves, s.SealedAt, token))
 }
 
 // leafDigest binds a file's hash and its validation evidence into one leaf.
@@ -86,13 +105,19 @@ func leafDigest(fileSHA []byte, v *pdfcheck.Result) ([]byte, error) {
 	return h.Sum(nil), nil
 }
 
-// SealDigests builds the tree over leaf digests and signs its root.
-func SealDigests(k *PrivateKey, digests [][]byte, now time.Time) (Seal, [][]merkle.Step, error) {
+// SealDigests builds the tree over leaf digests, timestamps the root if
+// stamper is set, and signs the result.
+func SealDigests(ctx context.Context, k *PrivateKey, digests [][]byte, now time.Time, stamper Stamper) (Seal, [][]merkle.Step, error) {
 	root, paths, err := merkle.Build(digests)
 	if err != nil {
 		return Seal{}, nil, err
 	}
 	s := Seal{Root: root, Leaves: len(digests), SealedAt: now.UTC().Format(time.RFC3339), SLHParam: k.slh.ID.String()}
+	if stamper != nil {
+		if s.TSAToken, err = stamper.Stamp(ctx, root); err != nil {
+			return Seal{}, nil, fmt.Errorf("trusted timestamp: %w", err)
+		}
+	}
 	msg := s.statement()
 	if s.MLDSA87, err = k.mldsa.Sign(rand.Reader, msg, &mldsa.Options{Context: Context}); err != nil {
 		return Seal{}, nil, fmt.Errorf("ML-DSA sign: %w", err)
@@ -104,9 +129,8 @@ func SealDigests(k *PrivateKey, digests [][]byte, now time.Time) (Seal, [][]merk
 }
 
 // SealDir seals every regular file under dir (skipping outDir) and writes
-// proofs to outDir/<relative path>.<batch id>.qvproof. PDFs are checked with
-// pdf first (pass nil to skip the check).
-func SealDir(ctx context.Context, k *PrivateKey, dir, outDir string, pdf PDFChecker) ([]Sealed, error) {
+// proofs to outDir/<relative path>.<batch id>.qvproof.
+func SealDir(ctx context.Context, k *PrivateKey, dir, outDir string, opts Options) ([]Sealed, error) {
 	files, err := listFiles(dir, outDir)
 	if err != nil {
 		return nil, err
@@ -114,7 +138,7 @@ func SealDir(ctx context.Context, k *PrivateKey, dir, outDir string, pdf PDFChec
 	if len(files) == 0 {
 		return nil, fmt.Errorf("no files to seal in %s", dir)
 	}
-	checks, err := checkPDFs(ctx, pdf, dir, files)
+	checks, err := checkPDFs(ctx, opts.PDF, dir, files)
 	if err != nil {
 		return nil, err
 	}
@@ -129,7 +153,7 @@ func SealDir(ctx context.Context, k *PrivateKey, dir, outDir string, pdf PDFChec
 			return nil, err
 		}
 	}
-	s, paths, err := SealDigests(k, leaves, time.Now())
+	s, paths, err := SealDigests(ctx, k, leaves, time.Now(), opts.TSA)
 	if err != nil {
 		return nil, err
 	}
@@ -182,7 +206,21 @@ func checkPDFs(ctx context.Context, pdf PDFChecker, dir string, files []string) 
 
 // VerifyFile checks a file against its proof and the sealer's public key.
 // It returns the proof only if the file is unchanged and both signatures hold.
-func VerifyFile(pub *PublicKey, filePath, proofPath string) (*Proof, error) {
+// If the seal has a trusted timestamp, it must verify against tsaRoots, and
+// its details are returned (nil when the seal has no timestamp).
+func VerifyFile(pub *PublicKey, filePath, proofPath string, tsaRoots *x509.CertPool) (*Proof, *tsa.Info, error) {
+	p, err := verifyFile(pub, filePath, proofPath)
+	if err != nil || len(p.Seal.TSAToken) == 0 {
+		return p, nil, err
+	}
+	info, err := tsa.Verify(p.Seal.TSAToken, p.Seal.Root, tsaRoots)
+	if err != nil {
+		return nil, nil, err
+	}
+	return p, &info, nil
+}
+
+func verifyFile(pub *PublicKey, filePath, proofPath string) (*Proof, error) {
 	b, err := os.ReadFile(proofPath)
 	if err != nil {
 		return nil, fmt.Errorf("read proof: %w", err)

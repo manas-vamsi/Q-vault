@@ -7,16 +7,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/manas-vamsi/Q-vault/internal/pdfcheck"
 	"github.com/manas-vamsi/Q-vault/internal/seal"
+	"github.com/manas-vamsi/Q-vault/internal/tsa"
 )
 
 const usage = `qvault - quantum-safe document sealing
 
   qvault keygen [-dir .]                                create a sealing key pair
-  qvault seal   [-key qvault.key] [-out qvault-proofs] [-trust certs/] [-python python] [-no-pdf-check] <folder>
-  qvault verify [-pub qvault.pub] <file> <proof>
+  qvault seal   [-key qvault.key] [-out qvault-proofs] [-trust certs/] [-python python] [-no-pdf-check] [-tsa URL] <folder>
+  qvault verify [-pub qvault.pub] [-tsa-roots certs/] <file> <proof>
 `
 
 func main() {
@@ -65,6 +67,7 @@ func sealCmd(args []string) error {
 	trust := fs.String("trust", "", "folder of trusted root certificates for PDF signatures (e.g. CCA India roots)")
 	py := fs.String("python", envOr("QVAULT_PYTHON", "python"), "Python with pyHanko installed")
 	noPDF := fs.Bool("no-pdf-check", false, "seal PDFs without checking their signatures")
+	tsaURL := fs.String("tsa", "", "RFC 3161 Time-Stamp Authority URL for a trusted seal date (only a hash is sent)")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
 		return fmt.Errorf("seal needs exactly one folder")
@@ -73,11 +76,18 @@ func sealCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	var checker seal.PDFChecker
+	var opts seal.Options
 	if !*noPDF {
-		checker = pdfcheck.Checker{Python: *py, TrustDir: *trust}
+		opts.PDF = pdfcheck.Checker{Python: *py, TrustDir: *trust}
 	}
-	res, err := seal.SealDir(context.Background(), k, fs.Arg(0), *out, checker)
+	if *tsaURL != "" {
+		opts.TSA = tsa.Client{URL: *tsaURL}
+	} else {
+		fmt.Println("note: no -tsa given, so the seal date comes only from this computer's clock")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	res, err := seal.SealDir(ctx, k, fs.Arg(0), *out, opts)
 	if err != nil {
 		return err
 	}
@@ -100,6 +110,7 @@ func envOr(name, fallback string) string {
 func verify(args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ExitOnError)
 	pubPath := fs.String("pub", seal.PubKeyFile, "sealer's public key file")
+	tsaRoots := fs.String("tsa-roots", "", "folder of trusted timestamp-authority root certificates (default: system trust store)")
 	fs.Parse(args)
 	if fs.NArg() != 2 {
 		return fmt.Errorf("verify needs <file> <proof>")
@@ -108,12 +119,21 @@ func verify(args []string) error {
 	if err != nil {
 		return err
 	}
-	p, err := seal.VerifyFile(pub, fs.Arg(0), fs.Arg(1))
+	roots, err := tsa.LoadRoots(*tsaRoots)
+	if err != nil {
+		return err
+	}
+	p, ts, err := seal.VerifyFile(pub, fs.Arg(0), fs.Arg(1), roots)
 	if err != nil {
 		fmt.Println("INVALID:", err)
 		os.Exit(1)
 	}
-	fmt.Printf("VALID: file is unchanged since %s (sealer's clock); quantum-safe seal is genuine\n", p.Seal.SealedAt)
+	if ts != nil {
+		fmt.Printf("VALID: file is unchanged since %s (trusted timestamp by %s); quantum-safe seal is genuine\n",
+			ts.Time.Format(time.RFC3339), ts.TSA)
+	} else {
+		fmt.Printf("VALID: file is unchanged since %s (sealer's clock, no trusted timestamp); quantum-safe seal is genuine\n", p.Seal.SealedAt)
+	}
 	if v := p.Validation; v != nil {
 		fmt.Printf("PDF signatures when sealed (%s, %s): %s\n", v.Tool, v.CheckedAt, v.Short())
 	}

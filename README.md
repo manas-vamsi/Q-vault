@@ -77,9 +77,11 @@ export QVAULT_PYTHON=.venv/Scripts/python                                 # Linu
 
 go build -o qvault ./cmd/qvault
 ./qvault keygen                                  # writes qvault.key (secret) and qvault.pub
-./qvault seal -trust trusted-roots/ ./documents  # checks PDF signatures, seals, writes proofs to qvault-proofs/
+./qvault seal -trust trusted-roots/ -tsa http://timestamp.digicert.com ./documents   # check PDFs, timestamp, seal
 ./qvault verify ./documents/deed.pdf qvault-proofs/deed.pdf.<batch>.qvproof
 ```
+
+`-tsa` adds a trusted date from an RFC 3161 Time-Stamp Authority (only a hash is sent). `verify` checks it against the system trust store, or `-tsa-roots <folder>`.
 
 `-trust` points to a folder of root certificates (for example CCA India roots). Without it, PDF signatures are still checked for integrity but reported as not trusted. Use `-no-pdf-check` to skip PDF checks.
 
@@ -91,7 +93,7 @@ go build -o qvault ./cmd/qvault
 - [x] PDF signature check before sealing (pyHanko), with the result bound into the seal
 - [ ] Online revocation checks (OCSP/CRL) and full long-term validation
 - [ ] RFC 4998 Evidence Record encoding
-- [ ] Trusted timestamps (RFC 3161)
+- [x] Trusted timestamps (RFC 3161) from any public TSA, bound under the PQC seal
 - [ ] Evidence renewal scheduler
 - [ ] **Lock:** encrypted folders and quantum-safe sharing (ML-KEM + X25519)
 - [ ] Sealed, tamper-proof access logs

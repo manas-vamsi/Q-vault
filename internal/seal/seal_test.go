@@ -2,7 +2,9 @@ package seal
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,7 +12,21 @@ import (
 	"time"
 
 	"github.com/manas-vamsi/Q-vault/internal/pdfcheck"
+	"github.com/manas-vamsi/Q-vault/internal/tsa"
+	"github.com/manas-vamsi/Q-vault/internal/tsa/tsatest"
 )
+
+// testRoots trusts the fake TSA started in setup.
+var testRoots *x509.CertPool
+
+// verifyT verifies against the fake TSA and requires a timestamp.
+func verifyT(pub *PublicKey, file, proof string) (*Proof, error) {
+	p, info, err := VerifyFile(pub, file, proof, testRoots)
+	if err == nil && info == nil {
+		return nil, errors.New("seal has no trusted timestamp")
+	}
+	return p, err
+}
 
 // fakeChecker reports every PDF as having one intact but untrusted signature.
 type fakeChecker struct{}
@@ -49,11 +65,13 @@ func setup(t *testing.T) (pub *PublicKey, docs, proofs, keyDir string) {
 			t.Fatal(err)
 		}
 	}
+	srv := tsatest.New(t)
+	testRoots = srv.Roots
 	sk, err := LoadPrivateKey(filepath.Join(keyDir, PrivKeyFile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := SealDir(context.Background(), sk, docs, proofs, fakeChecker{})
+	res, err := SealDir(context.Background(), sk, docs, proofs, Options{PDF: fakeChecker{}, TSA: tsa.Client{URL: srv.URL}})
 	if err != nil || len(res) != 3 || res[0].Validation == nil {
 		t.Fatalf("SealDir = %+v, %v; want 3 checked files", res, err)
 	}
@@ -76,7 +94,7 @@ func TestSealAndVerify(t *testing.T) {
 	pub, docs, proofs, keyDir := setup(t)
 
 	for _, rel := range []string{"deed.pdf", "hr/offer.pdf", "hr/nda.pdf"} {
-		if _, err := VerifyFile(pub, filepath.Join(docs, filepath.FromSlash(rel)), proofFor(t, proofs, rel)); err != nil {
+		if _, err := verifyT(pub, filepath.Join(docs, filepath.FromSlash(rel)), proofFor(t, proofs, rel)); err != nil {
 			t.Errorf("%s: %v", rel, err)
 		}
 	}
@@ -84,13 +102,13 @@ func TestSealAndVerify(t *testing.T) {
 	t.Run("changed file fails", func(t *testing.T) {
 		f := filepath.Join(docs, "deed.pdf")
 		os.WriteFile(f, []byte("forged deed"), 0o644)
-		if _, err := VerifyFile(pub, f, proofFor(t, proofs, "deed.pdf")); err == nil {
+		if _, err := verifyT(pub, f, proofFor(t, proofs, "deed.pdf")); err == nil {
 			t.Fatal("forged file verified")
 		}
 	})
 
 	t.Run("wrong file for proof fails", func(t *testing.T) {
-		_, err := VerifyFile(pub, filepath.Join(docs, "hr", "nda.pdf"), proofFor(t, proofs, "hr/offer.pdf"))
+		_, err := verifyT(pub, filepath.Join(docs, "hr", "nda.pdf"), proofFor(t, proofs, "hr/offer.pdf"))
 		if err == nil {
 			t.Fatal("nda verified against offer proof")
 		}
@@ -105,7 +123,7 @@ func TestSealAndVerify(t *testing.T) {
 		bad := filepath.Join(t.TempDir(), "bad"+ProofExt)
 		b, _ = json.Marshal(p)
 		os.WriteFile(bad, b, 0o644)
-		_, err := VerifyFile(pub, filepath.Join(docs, "hr", "nda.pdf"), bad)
+		_, err := verifyT(pub, filepath.Join(docs, "hr", "nda.pdf"), bad)
 		if err == nil || !strings.Contains(err.Error(), "signature invalid") {
 			t.Fatalf("backdated seal: got %v", err)
 		}
@@ -120,14 +138,37 @@ func TestSealAndVerify(t *testing.T) {
 		bad := filepath.Join(t.TempDir(), "bad"+ProofExt)
 		b, _ = json.Marshal(p)
 		os.WriteFile(bad, b, 0o644)
-		if _, err := VerifyFile(pub, filepath.Join(docs, "hr", "nda.pdf"), bad); err == nil {
+		if _, err := verifyT(pub, filepath.Join(docs, "hr", "nda.pdf"), bad); err == nil {
 			t.Fatal("edited PDF check still verified")
+		}
+	})
+
+	t.Run("swapped or removed timestamp fails", func(t *testing.T) {
+		pf := proofFor(t, proofs, "hr/nda.pdf")
+		for name, token := range map[string][]byte{"removed": nil, "other": []byte("not the sealed token")} {
+			var p Proof
+			b, _ := os.ReadFile(pf)
+			json.Unmarshal(b, &p)
+			p.Seal.TSAToken = token
+			bad := filepath.Join(t.TempDir(), "bad"+ProofExt)
+			b, _ = json.Marshal(p)
+			os.WriteFile(bad, b, 0o644)
+			if _, _, err := VerifyFile(pub, filepath.Join(docs, "hr", "nda.pdf"), bad, testRoots); err == nil {
+				t.Fatalf("%s timestamp still verified", name)
+			}
+		}
+	})
+
+	t.Run("untrusted timestamp authority fails", func(t *testing.T) {
+		_, _, err := VerifyFile(pub, filepath.Join(docs, "hr", "nda.pdf"), proofFor(t, proofs, "hr/nda.pdf"), x509.NewCertPool())
+		if err == nil {
+			t.Fatal("verified with a TSA nobody trusts")
 		}
 	})
 
 	t.Run("other key fails", func(t *testing.T) {
 		other, _ := GenerateKey()
-		_, err := VerifyFile(other.Public(), filepath.Join(docs, "hr", "nda.pdf"), proofFor(t, proofs, "hr/nda.pdf"))
+		_, err := verifyT(other.Public(), filepath.Join(docs, "hr", "nda.pdf"), proofFor(t, proofs, "hr/nda.pdf"))
 		if err == nil {
 			t.Fatal("verified with someone else's key")
 		}
@@ -147,14 +188,14 @@ func TestSealDirEdgeCases(t *testing.T) {
 	os.WriteFile(filepath.Join(docs, "notes.qvproof"), []byte("user file, not a proof"), 0o644)
 	out := filepath.Join(t.TempDir(), "proofs")
 
-	if res, err := SealDir(context.Background(), k, docs, out, nil); err != nil || len(res) != 1 {
+	if res, err := SealDir(context.Background(), k, docs, out, Options{}); err != nil || len(res) != 1 {
 		t.Fatalf("user .qvproof file not sealed: %v err=%v", res, err)
 	}
-	if _, err := SealDir(context.Background(), k, docs, docs, nil); err == nil {
+	if _, err := SealDir(context.Background(), k, docs, docs, Options{}); err == nil {
 		t.Fatal("sealing into the same folder should fail")
 	}
 	time.Sleep(1100 * time.Millisecond) // new second -> new batch id
-	if _, err := SealDir(context.Background(), k, docs, out, nil); err != nil {
+	if _, err := SealDir(context.Background(), k, docs, out, Options{}); err != nil {
 		t.Fatalf("re-sealing unchanged folder failed: %v", err)
 	}
 }
