@@ -1,1 +1,107 @@
-# Q-vault
+# Q-Vault
+
+**Quantum-safe proof and secrecy for documents that must stay trusted for decades.**
+
+Q-Vault seals signed documents (contracts, land records, court orders, compliance records) with post-quantum cryptography. You can then prove, years later, that a document existed, that its signature was valid when sealed, and that not one byte has changed. This holds even after quantum computers break RSA and ECDSA.
+
+> **Status:** early development. No release yet. APIs and formats will change.
+
+---
+
+## Why
+
+Most digitally signed documents today rely on **RSA or ECDSA**. That creates three problems:
+
+1. **Signatures stop being provable over time.** Certificates expire, and Certifying Authorities can be distrusted or shut down. After that, it is hard to show that a signature was valid on the day it was made.
+2. **Trust now, forge later.** A large quantum computer running Shor's algorithm could forge RSA/ECDSA signatures, so old signatures could no longer tell real documents from fakes.
+3. **Harvest now, decrypt later.** Files shared today using RSA/ECC key exchange can be recorded now and decrypted once quantum computers exist.
+
+Land records, contracts and regulated records often have to stay provable for **30 to 100 years**.
+
+---
+
+## What it does
+
+| Module | Purpose | Cryptography |
+|---|---|---|
+| 🔏 **Seal** | **Proof:** the document existed at time T, its signature was valid at T, and it is unchanged | SHA-384, Merkle trees, **SLH-DSA (FIPS 205) + ML-DSA (FIPS 204)**, RFC 4998 Evidence Records |
+| 🔐 **Lock** *(planned)* | **Secrecy:** only authorised people can read the document, now and after quantum | **AES-256-GCM** per file, keys wrapped with hybrid **X25519 + ML-KEM (FIPS 203)** |
+
+### How Seal works
+
+```
+Signed documents (PDF/PAdES, XML, any file)
+ 1. VALIDATE  verify the existing signature, certificate chain and revocation now, and keep that evidence
+ 2. HASH      compute a SHA-384 fingerprint of each document (the document never leaves your system)
+ 3. MERKLE    combine many fingerprints into a single root
+ 4. SEAL      sign the root with SLH-DSA + ML-DSA (hybrid), plus a timestamp
+ 5. EVIDENCE  write a small proof file for each document (RFC 4998 Evidence Record)
+ 6. RENEW     re-seal periodically, or when an algorithm weakens
+ 7. VERIFY    check a proof offline with the open-source verifier, no account needed
+```
+
+One post-quantum signature covers a whole batch. So large PQC signatures add almost nothing per document.
+
+---
+
+## Design principles
+
+- **Documents never leave your infrastructure.** Only hashes, and later only wrapped keys, are processed outside it.
+- **Open standards only:** NIST FIPS 203/204/205, IETF RFC 4998, RFC 3161, ETSI PAdES. No blockchain, no proprietary formats. Anyone can verify a proof without us.
+- **Hybrid cryptography:** classical and post-quantum algorithms together. Security holds as long as either one holds.
+- **Crypto agility:** algorithms and parameter sets are configuration, not hard-coded. Evidence can be renewed under new algorithms.
+- **No home-made cryptography.** We use only vetted libraries, with an external audit planned before any production release.
+
+---
+
+## Tech stack
+
+| Layer | Technology |
+|---|---|
+| Core engine, CLI, agent, verifier | **Go** (1.24+) |
+| Cryptography | Go standard library (`crypto/mlkem`, SHA-384, X25519, AES-GCM, X.509) + [Cloudflare CIRCL](https://github.com/cloudflare/circl) (ML-DSA, SLH-DSA) |
+| PDF signature validation | **Python + [pyHanko](https://github.com/MatthiasValvekens/pyHanko)**, as an internal helper |
+| Browser verifier *(planned)* | Go compiled to WebAssembly |
+| Dashboard *(planned)* | TypeScript + React |
+| Storage and packaging | PostgreSQL, Docker |
+
+---
+
+## Roadmap
+
+- [ ] **MVP:** `qvault seal <folder>` and `qvault verify <file> <evidence>`, with Merkle batching, hybrid SLH-DSA + ML-DSA root signatures, RFC 4998 evidence records, basic PAdES validation, and a standalone verifier
+- [ ] Full PAdES / long-term validation via pyHanko
+- [ ] Evidence renewal scheduler
+- [ ] **Lock:** encrypted folders and quantum-safe sharing (ML-KEM + X25519)
+- [ ] Sealed, tamper-proof access logs
+- [ ] Connectors (Google Drive, Microsoft 365, Zoho, and others)
+- [ ] Web dashboard and browser verifier
+- [ ] HSM / KMS integration (on-premise and cloud)
+- [ ] External cryptographic audit
+
+---
+
+## Standards referenced
+
+- [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final): ML-KEM
+- [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final): ML-DSA
+- [FIPS 205](https://csrc.nist.gov/pubs/fips/205/final): SLH-DSA
+- [RFC 4998](https://www.rfc-editor.org/rfc/rfc4998): Evidence Record Syntax (ERS)
+- [RFC 3161](https://www.rfc-editor.org/rfc/rfc3161): Time-Stamp Protocol
+- ETSI EN 319 142: PAdES
+
+---
+
+## Glossary
+
+- **PQC:** post-quantum cryptography, algorithms designed to resist quantum computers.
+- **ML-KEM / ML-DSA / SLH-DSA:** NIST's post-quantum standards for key exchange, lattice signatures and hash-based signatures.
+- **Merkle tree:** a tree of hashes where one root fingerprint commits to many documents.
+- **Evidence Record (RFC 4998):** a standard proof that data existed at a point in time and has not changed.
+- **PAdES:** the PDF advanced electronic signature format.
+
+---
+
+## License
+
+To be decided.
