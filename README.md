@@ -79,6 +79,7 @@ go build -o qvault ./cmd/qvault
 ./qvault keygen                                  # writes qvault.key (secret) and qvault.pub
 ./qvault seal -trust trusted-roots/ -tsa http://timestamp.digicert.com ./documents   # check PDFs, timestamp, seal
 ./qvault verify ./documents/deed.pdf qvault-proofs/deed.pdf.<batch>.qvproof
+./qvault verify-chain                            # check that no past batch was removed or rewritten
 ```
 
 `-tsa` adds a trusted date from an RFC 3161 Time-Stamp Authority (only a hash is sent). `verify` checks it against the system trust store, or `-tsa-roots <folder>`.
@@ -94,6 +95,8 @@ go build -o qvault ./cmd/qvault
 - [ ] Online revocation checks (OCSP/CRL) and full long-term validation
 - [ ] RFC 4998 Evidence Record encoding
 - [x] Trusted timestamps (RFC 3161) from any public TSA, bound under the PQC seal
+- [x] Seal chain: every batch links to the previous one (`qvault verify-chain`)
+- [ ] Publish chain heads to a public append-only log (so even a stolen key can't rewrite history)
 - [ ] Evidence renewal scheduler
 - [ ] **Lock:** encrypted folders and quantum-safe sharing (ML-KEM + X25519)
 - [ ] Sealed, tamper-proof access logs

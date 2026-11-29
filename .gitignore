@@ -9,3 +9,7 @@ qvault-proofs/
 # Python helper environment
 .venv/
 __pycache__/
+
+# local seal chain
+*.chain
+*.chain.lock

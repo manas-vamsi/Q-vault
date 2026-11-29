@@ -18,7 +18,9 @@ const usage = `qvault - quantum-safe document sealing
 
   qvault keygen [-dir .]                                create a sealing key pair
   qvault seal   [-key qvault.key] [-out qvault-proofs] [-trust certs/] [-python python] [-no-pdf-check] [-tsa URL] <folder>
+                [-chain qvault.chain] <folder>
   qvault verify [-pub qvault.pub] [-tsa-roots certs/] <file> <proof>
+  qvault verify-chain [-pub qvault.pub] [-tsa-roots certs/] [-chain qvault.chain]
 `
 
 func main() {
@@ -34,6 +36,8 @@ func main() {
 		err = sealCmd(os.Args[2:])
 	case "verify":
 		err = verify(os.Args[2:])
+	case "verify-chain":
+		err = verifyChain(os.Args[2:])
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
@@ -68,6 +72,7 @@ func sealCmd(args []string) error {
 	py := fs.String("python", envOr("QVAULT_PYTHON", "python"), "Python with pyHanko installed")
 	noPDF := fs.Bool("no-pdf-check", false, "seal PDFs without checking their signatures")
 	tsaURL := fs.String("tsa", "", "RFC 3161 Time-Stamp Authority URL for a trusted seal date (only a hash is sent)")
+	chain := fs.String("chain", "", "chain log linking every batch (default: qvault.chain next to the key)")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
 		return fmt.Errorf("seal needs exactly one folder")
@@ -76,7 +81,10 @@ func sealCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	var opts seal.Options
+	if *chain == "" {
+		*chain = filepath.Join(filepath.Dir(*key), chainFile)
+	}
+	opts := seal.Options{ChainFile: *chain}
 	if !*noPDF {
 		opts.PDF = pdfcheck.Checker{Python: *py, TrustDir: *trust}
 	}
@@ -96,7 +104,33 @@ func sealCmd(args []string) error {
 			fmt.Printf("  %s: %s\n", r.File, r.Validation.Short())
 		}
 	}
-	fmt.Printf("Sealed %d files. Proofs in %s\n", len(res), *out)
+	fmt.Printf("Sealed %d files. Proofs in %s. Batch added to chain %s\n", len(res), *out, *chain)
+	return nil
+}
+
+const chainFile = "qvault.chain"
+
+func verifyChain(args []string) error {
+	fs := flag.NewFlagSet("verify-chain", flag.ExitOnError)
+	pubPath := fs.String("pub", seal.PubKeyFile, "sealer's public key file")
+	tsaRoots := fs.String("tsa-roots", "", "folder of trusted timestamp-authority root certificates (default: system trust store)")
+	chain := fs.String("chain", chainFile, "chain log to check")
+	fs.Parse(args)
+	pub, err := seal.LoadPublicKey(*pubPath)
+	if err != nil {
+		return err
+	}
+	roots, err := tsa.LoadRoots(*tsaRoots)
+	if err != nil {
+		return err
+	}
+	rep, err := seal.VerifyChain(pub, *chain, roots)
+	if err != nil {
+		fmt.Println("CHAIN BROKEN:", err)
+		os.Exit(1)
+	}
+	fmt.Printf("CHAIN OK: %d batches, all linked and signed (%d with trusted timestamps)\n", rep.Seals, rep.Timestamps)
+	fmt.Printf("Chain head: %x\n", rep.Head)
 	return nil
 }
 
@@ -134,6 +168,7 @@ func verify(args []string) error {
 	} else {
 		fmt.Printf("VALID: file is unchanged since %s (sealer's clock, no trusted timestamp); quantum-safe seal is genuine\n", p.Seal.SealedAt)
 	}
+	fmt.Printf("Batch #%d in the seal chain\n", p.Seal.Seq)
 	if v := p.Validation; v != nil {
 		fmt.Printf("PDF signatures when sealed (%s, %s): %s\n", v.Tool, v.CheckedAt, v.Short())
 	}
