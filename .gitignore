@@ -1,0 +1,7 @@
+# never commit sealing keys
+*.key
+
+# build output and local runs
+*.exe
+/qvault
+qvault-proofs/

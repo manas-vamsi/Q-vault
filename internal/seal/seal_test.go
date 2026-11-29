@@ -1,0 +1,132 @@
+package seal
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// setup creates keys and a small folder, seals it, and returns paths.
+func setup(t *testing.T) (pub *PublicKey, docs, proofs, keyDir string) {
+	t.Helper()
+	base := t.TempDir()
+	keyDir = filepath.Join(base, "keys")
+	docs = filepath.Join(base, "docs")
+	proofs = filepath.Join(docs, "proofs") // inside docs: must be skipped
+	for _, d := range []string{keyDir, filepath.Join(docs, "hr")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	k, err := GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteKeyPair(keyDir, k); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"deed.pdf": "land deed", "hr/offer.pdf": "offer letter", "hr/nda.pdf": "nda",
+	} {
+		if err := os.WriteFile(filepath.Join(docs, filepath.FromSlash(name)), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sk, err := LoadPrivateKey(filepath.Join(keyDir, PrivKeyFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := SealDir(sk, docs, proofs)
+	if err != nil || n != 3 {
+		t.Fatalf("SealDir = %d, %v; want 3, nil", n, err)
+	}
+	if pub, err = LoadPublicKey(filepath.Join(keyDir, PubKeyFile)); err != nil {
+		t.Fatal(err)
+	}
+	return pub, docs, proofs, keyDir
+}
+
+func proofFor(t *testing.T, proofs, rel string) string {
+	t.Helper()
+	m, _ := filepath.Glob(filepath.Join(proofs, filepath.FromSlash(rel)) + ".*" + ProofExt)
+	if len(m) != 1 {
+		t.Fatalf("want 1 proof for %s, got %v", rel, m)
+	}
+	return m[0]
+}
+
+func TestSealAndVerify(t *testing.T) {
+	pub, docs, proofs, keyDir := setup(t)
+
+	for _, rel := range []string{"deed.pdf", "hr/offer.pdf", "hr/nda.pdf"} {
+		if _, err := VerifyFile(pub, filepath.Join(docs, filepath.FromSlash(rel)), proofFor(t, proofs, rel)); err != nil {
+			t.Errorf("%s: %v", rel, err)
+		}
+	}
+
+	t.Run("changed file fails", func(t *testing.T) {
+		f := filepath.Join(docs, "deed.pdf")
+		os.WriteFile(f, []byte("forged deed"), 0o644)
+		if _, err := VerifyFile(pub, f, proofFor(t, proofs, "deed.pdf")); err == nil {
+			t.Fatal("forged file verified")
+		}
+	})
+
+	t.Run("wrong file for proof fails", func(t *testing.T) {
+		_, err := VerifyFile(pub, filepath.Join(docs, "hr", "nda.pdf"), proofFor(t, proofs, "hr/offer.pdf"))
+		if err == nil {
+			t.Fatal("nda verified against offer proof")
+		}
+	})
+
+	t.Run("tampered seal fails", func(t *testing.T) {
+		pf := proofFor(t, proofs, "hr/nda.pdf")
+		var p Proof
+		b, _ := os.ReadFile(pf)
+		json.Unmarshal(b, &p)
+		p.Seal.SealedAt = "2001-01-01T00:00:00Z" // backdate attempt
+		bad := filepath.Join(t.TempDir(), "bad"+ProofExt)
+		b, _ = json.Marshal(p)
+		os.WriteFile(bad, b, 0o644)
+		_, err := VerifyFile(pub, filepath.Join(docs, "hr", "nda.pdf"), bad)
+		if err == nil || !strings.Contains(err.Error(), "signature invalid") {
+			t.Fatalf("backdated seal: got %v", err)
+		}
+	})
+
+	t.Run("other key fails", func(t *testing.T) {
+		other, _ := GenerateKey()
+		_, err := VerifyFile(other.Public(), filepath.Join(docs, "hr", "nda.pdf"), proofFor(t, proofs, "hr/nda.pdf"))
+		if err == nil {
+			t.Fatal("verified with someone else's key")
+		}
+	})
+
+	t.Run("keys never overwritten", func(t *testing.T) {
+		k, _ := GenerateKey()
+		if err := WriteKeyPair(keyDir, k); err == nil {
+			t.Fatal("existing key was overwritten")
+		}
+	})
+}
+
+func TestSealDirEdgeCases(t *testing.T) {
+	k, _ := GenerateKey()
+	docs := t.TempDir()
+	os.WriteFile(filepath.Join(docs, "notes.qvproof"), []byte("user file, not a proof"), 0o644)
+	out := filepath.Join(t.TempDir(), "proofs")
+
+	if n, err := SealDir(k, docs, out); err != nil || n != 1 {
+		t.Fatalf("user .qvproof file not sealed: n=%d err=%v", n, err)
+	}
+	if _, err := SealDir(k, docs, docs); err == nil {
+		t.Fatal("sealing into the same folder should fail")
+	}
+	time.Sleep(1100 * time.Millisecond) // new second -> new batch id
+	if _, err := SealDir(k, docs, out); err != nil {
+		t.Fatalf("re-sealing unchanged folder failed: %v", err)
+	}
+}
