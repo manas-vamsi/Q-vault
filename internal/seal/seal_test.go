@@ -1,13 +1,27 @@
 package seal
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/manas-vamsi/Q-vault/internal/pdfcheck"
 )
+
+// fakeChecker reports every PDF as having one intact but untrusted signature.
+type fakeChecker struct{}
+
+func (fakeChecker) Check(_ context.Context, paths []string) (map[string]*pdfcheck.Result, error) {
+	out := map[string]*pdfcheck.Result{}
+	for _, p := range paths {
+		out[p] = &pdfcheck.Result{Tool: "fake", Signatures: []pdfcheck.Signature{{Field: "Sig1", Intact: true, Valid: true}}}
+	}
+	return out, nil
+}
 
 // setup creates keys and a small folder, seals it, and returns paths.
 func setup(t *testing.T) (pub *PublicKey, docs, proofs, keyDir string) {
@@ -39,9 +53,9 @@ func setup(t *testing.T) (pub *PublicKey, docs, proofs, keyDir string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, err := SealDir(sk, docs, proofs)
-	if err != nil || n != 3 {
-		t.Fatalf("SealDir = %d, %v; want 3, nil", n, err)
+	res, err := SealDir(context.Background(), sk, docs, proofs, fakeChecker{})
+	if err != nil || len(res) != 3 || res[0].Validation == nil {
+		t.Fatalf("SealDir = %+v, %v; want 3 checked files", res, err)
 	}
 	if pub, err = LoadPublicKey(filepath.Join(keyDir, PubKeyFile)); err != nil {
 		t.Fatal(err)
@@ -97,6 +111,20 @@ func TestSealAndVerify(t *testing.T) {
 		}
 	})
 
+	t.Run("edited PDF check fails", func(t *testing.T) {
+		pf := proofFor(t, proofs, "hr/nda.pdf")
+		var p Proof
+		b, _ := os.ReadFile(pf)
+		json.Unmarshal(b, &p)
+		p.Validation.Signatures[0].Trusted = true // pretend the signer was trusted
+		bad := filepath.Join(t.TempDir(), "bad"+ProofExt)
+		b, _ = json.Marshal(p)
+		os.WriteFile(bad, b, 0o644)
+		if _, err := VerifyFile(pub, filepath.Join(docs, "hr", "nda.pdf"), bad); err == nil {
+			t.Fatal("edited PDF check still verified")
+		}
+	})
+
 	t.Run("other key fails", func(t *testing.T) {
 		other, _ := GenerateKey()
 		_, err := VerifyFile(other.Public(), filepath.Join(docs, "hr", "nda.pdf"), proofFor(t, proofs, "hr/nda.pdf"))
@@ -119,14 +147,14 @@ func TestSealDirEdgeCases(t *testing.T) {
 	os.WriteFile(filepath.Join(docs, "notes.qvproof"), []byte("user file, not a proof"), 0o644)
 	out := filepath.Join(t.TempDir(), "proofs")
 
-	if n, err := SealDir(k, docs, out); err != nil || n != 1 {
-		t.Fatalf("user .qvproof file not sealed: n=%d err=%v", n, err)
+	if res, err := SealDir(context.Background(), k, docs, out, nil); err != nil || len(res) != 1 {
+		t.Fatalf("user .qvproof file not sealed: %v err=%v", res, err)
 	}
-	if _, err := SealDir(k, docs, docs); err == nil {
+	if _, err := SealDir(context.Background(), k, docs, docs, nil); err == nil {
 		t.Fatal("sealing into the same folder should fail")
 	}
 	time.Sleep(1100 * time.Millisecond) // new second -> new batch id
-	if _, err := SealDir(k, docs, out); err != nil {
+	if _, err := SealDir(context.Background(), k, docs, out, nil); err != nil {
 		t.Fatalf("re-sealing unchanged folder failed: %v", err)
 	}
 }

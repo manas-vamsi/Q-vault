@@ -67,10 +67,31 @@ One post-quantum signature covers a whole batch. So large PQC signatures add alm
 
 ---
 
+## Quick start
+
+Requires Go 1.26+ and, for PDF signature checks, Python with pyHanko.
+
+```bash
+python -m venv .venv && .venv/Scripts/pip install -r requirements.txt   # Linux/macOS: .venv/bin/pip
+export QVAULT_PYTHON=.venv/Scripts/python                                 # Linux/macOS: .venv/bin/python
+
+go build -o qvault ./cmd/qvault
+./qvault keygen                                  # writes qvault.key (secret) and qvault.pub
+./qvault seal -trust trusted-roots/ ./documents  # checks PDF signatures, seals, writes proofs to qvault-proofs/
+./qvault verify ./documents/deed.pdf qvault-proofs/deed.pdf.<batch>.qvproof
+```
+
+`-trust` points to a folder of root certificates (for example CCA India roots). Without it, PDF signatures are still checked for integrity but reported as not trusted. Use `-no-pdf-check` to skip PDF checks.
+
+---
+
 ## Roadmap
 
-- [ ] **MVP:** `qvault seal <folder>` and `qvault verify <file> <evidence>`, with Merkle batching, hybrid SLH-DSA + ML-DSA root signatures, RFC 4998 evidence records, basic PAdES validation, and a standalone verifier
-- [ ] Full PAdES / long-term validation via pyHanko
+- [x] **MVP:** `qvault keygen`, `qvault seal <folder>` and `qvault verify <file> <proof>`, with Merkle batching and hybrid SLH-DSA + ML-DSA root signatures (JSON proofs for now)
+- [x] PDF signature check before sealing (pyHanko), with the result bound into the seal
+- [ ] Online revocation checks (OCSP/CRL) and full long-term validation
+- [ ] RFC 4998 Evidence Record encoding
+- [ ] Trusted timestamps (RFC 3161)
 - [ ] Evidence renewal scheduler
 - [ ] **Lock:** encrypted folders and quantum-safe sharing (ML-KEM + X25519)
 - [ ] Sealed, tamper-proof access logs

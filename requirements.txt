@@ -1,0 +1,2 @@
+# Runtime deps for the embedded PDF signature checker (internal/pdfcheck/validate.py)
+pyHanko==0.38.2

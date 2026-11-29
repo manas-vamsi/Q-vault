@@ -4,6 +4,7 @@ package seal
 
 import (
 	"bytes"
+	"context"
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha512"
@@ -14,18 +15,22 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/cloudflare/circl/sign/slhdsa"
 	"github.com/manas-vamsi/Q-vault/internal/merkle"
+	"github.com/manas-vamsi/Q-vault/internal/pdfcheck"
 )
 
 const (
 	// Context is bound into both signatures so they can't be reused elsewhere.
 	Context     = "qvault-seal/v1"
-	proofFormat = "qvault-proof/v1"
+	proofFormat = "qvault-proof/v2"
+	leafDomain  = "qvault-leaf/v2\n"
 	ProofExt    = ".qvproof"
 )
 
@@ -40,21 +45,48 @@ type Seal struct {
 	SLHDSASig []byte `json:"slhdsa_sig"`
 }
 
-// Proof lets anyone check one file against a seal, offline.
+// Proof lets anyone check one file against a seal, offline. Validation (the
+// PDF signature check done at sealing time) is bound into the Merkle leaf, so
+// it can't be edited afterwards.
 // ponytail: JSON for the MVP; RFC 4998 (ASN.1) encoding is a later step.
 type Proof struct {
-	Format string        `json:"format"`
-	File   string        `json:"file"`
-	SHA384 []byte        `json:"sha384"`
-	Path   []merkle.Step `json:"path"`
-	Seal   Seal          `json:"seal"`
+	Format     string           `json:"format"`
+	File       string           `json:"file"`
+	SHA384     []byte           `json:"sha384"`
+	Validation *pdfcheck.Result `json:"validation,omitempty"`
+	Path       []merkle.Step    `json:"path"`
+	Seal       Seal             `json:"seal"`
+}
+
+// PDFChecker validates existing PDF signatures before sealing.
+type PDFChecker interface {
+	Check(ctx context.Context, paths []string) (map[string]*pdfcheck.Result, error)
+}
+
+// Sealed reports one sealed file and its PDF signature evidence (nil if none).
+type Sealed struct {
+	File       string
+	Validation *pdfcheck.Result
 }
 
 func (s *Seal) statement() []byte {
 	return []byte(fmt.Sprintf("%s\n%x\n%d\n%s\n", Context, s.Root, s.Leaves, s.SealedAt))
 }
 
-// SealDigests builds the tree over digests and signs its root.
+// leafDigest binds a file's hash and its validation evidence into one leaf.
+func leafDigest(fileSHA []byte, v *pdfcheck.Result) ([]byte, error) {
+	vb, err := json.Marshal(v)
+	if err != nil {
+		return nil, fmt.Errorf("encode validation: %w", err)
+	}
+	h := sha512.New384()
+	h.Write([]byte(leafDomain))
+	h.Write(fileSHA)
+	h.Write(vb)
+	return h.Sum(nil), nil
+}
+
+// SealDigests builds the tree over leaf digests and signs its root.
 func SealDigests(k *PrivateKey, digests [][]byte, now time.Time) (Seal, [][]merkle.Step, error) {
 	root, paths, err := merkle.Build(digests)
 	if err != nil {
@@ -72,45 +104,85 @@ func SealDigests(k *PrivateKey, digests [][]byte, now time.Time) (Seal, [][]merk
 }
 
 // SealDir seals every regular file under dir (skipping outDir) and writes
-// proofs to outDir/<relative path>.<root prefix>.qvproof. Returns the count.
-func SealDir(k *PrivateKey, dir, outDir string) (int, error) {
+// proofs to outDir/<relative path>.<batch id>.qvproof. PDFs are checked with
+// pdf first (pass nil to skip the check).
+func SealDir(ctx context.Context, k *PrivateKey, dir, outDir string, pdf PDFChecker) ([]Sealed, error) {
 	files, err := listFiles(dir, outDir)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	if len(files) == 0 {
-		return 0, fmt.Errorf("no files to seal in %s", dir)
+		return nil, fmt.Errorf("no files to seal in %s", dir)
 	}
-	digests := make([][]byte, len(files))
+	checks, err := checkPDFs(ctx, pdf, dir, files)
+	if err != nil {
+		return nil, err
+	}
+	// ponytail: a file edited between the PDF check and hashing is not detected; lock or copy files if that matters.
+	fileSHA := make([][]byte, len(files))
+	leaves := make([][]byte, len(files))
 	for i, rel := range files {
-		if digests[i], err = hashFile(filepath.Join(dir, filepath.FromSlash(rel))); err != nil {
-			return 0, err
+		if fileSHA[i], err = hashFile(filepath.Join(dir, filepath.FromSlash(rel))); err != nil {
+			return nil, err
+		}
+		if leaves[i], err = leafDigest(fileSHA[i], checks[rel]); err != nil {
+			return nil, err
 		}
 	}
-	s, paths, err := SealDigests(k, digests, time.Now())
+	s, paths, err := SealDigests(k, leaves, time.Now())
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	// Batch id covers root and time, so re-sealing an unchanged folder later
 	// writes new proofs instead of colliding with the old ones.
 	stmt := sha512.Sum384(s.statement())
 	batch := hex.EncodeToString(stmt[:])[:16]
+	sealed := make([]Sealed, len(files))
 	for i, rel := range files {
-		p := Proof{Format: proofFormat, File: rel, SHA384: digests[i], Path: paths[i], Seal: s}
+		p := Proof{Format: proofFormat, File: rel, SHA384: fileSHA[i], Validation: checks[rel], Path: paths[i], Seal: s}
 		out := filepath.Join(outDir, filepath.FromSlash(rel)+"."+batch+ProofExt)
 		if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
-			return i, fmt.Errorf("create proof dir: %w", err)
+			return nil, fmt.Errorf("create proof dir: %w", err)
 		}
 		if err := writeNew(out, 0o644, p); err != nil {
-			return i, err
+			return nil, err
+		}
+		sealed[i] = Sealed{File: rel, Validation: checks[rel]}
+	}
+	return sealed, nil
+}
+
+// checkPDFs runs the PDF checker on every .pdf file, keyed by relative path.
+func checkPDFs(ctx context.Context, pdf PDFChecker, dir string, files []string) (map[string]*pdfcheck.Result, error) {
+	if pdf == nil {
+		return nil, nil
+	}
+	relByPath := map[string]string{}
+	var paths []string
+	for _, rel := range files {
+		if strings.EqualFold(path.Ext(rel), ".pdf") {
+			p := filepath.Join(dir, filepath.FromSlash(rel))
+			relByPath[p] = rel
+			paths = append(paths, p)
 		}
 	}
-	return len(files), nil
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	res, err := pdf.Check(ctx, paths)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]*pdfcheck.Result, len(res))
+	for p, rel := range relByPath {
+		out[rel] = res[p]
+	}
+	return out, nil
 }
 
 // VerifyFile checks a file against its proof and the sealer's public key.
-// It returns the seal only if the file is unchanged and both signatures hold.
-func VerifyFile(pub *PublicKey, filePath, proofPath string) (*Seal, error) {
+// It returns the proof only if the file is unchanged and both signatures hold.
+func VerifyFile(pub *PublicKey, filePath, proofPath string) (*Proof, error) {
 	b, err := os.ReadFile(proofPath)
 	if err != nil {
 		return nil, fmt.Errorf("read proof: %w", err)
@@ -129,13 +201,17 @@ func VerifyFile(pub *PublicKey, filePath, proofPath string) (*Seal, error) {
 	if !bytes.Equal(d, p.SHA384) {
 		return nil, errors.New("file has changed since it was sealed")
 	}
-	if !bytes.Equal(merkle.RootFromProof(d, p.Path), p.Seal.Root) {
-		return nil, errors.New("proof path does not lead to the sealed root")
+	leaf, err := leafDigest(d, p.Validation)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(merkle.RootFromProof(leaf, p.Path), p.Seal.Root) {
+		return nil, errors.New("proof does not match the sealed root (proof or its PDF check was altered)")
 	}
 	if err := verifySeal(pub, &p.Seal); err != nil {
 		return nil, err
 	}
-	return &p.Seal, nil
+	return &p, nil
 }
 
 func verifySeal(pub *PublicKey, s *Seal) error {

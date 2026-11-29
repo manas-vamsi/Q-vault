@@ -2,18 +2,20 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
 
+	"github.com/manas-vamsi/Q-vault/internal/pdfcheck"
 	"github.com/manas-vamsi/Q-vault/internal/seal"
 )
 
 const usage = `qvault - quantum-safe document sealing
 
   qvault keygen [-dir .]                                create a sealing key pair
-  qvault seal   [-key qvault.key] [-out qvault-proofs] <folder>
+  qvault seal   [-key qvault.key] [-out qvault-proofs] [-trust certs/] [-python python] [-no-pdf-check] <folder>
   qvault verify [-pub qvault.pub] <file> <proof>
 `
 
@@ -60,6 +62,9 @@ func sealCmd(args []string) error {
 	fs := flag.NewFlagSet("seal", flag.ExitOnError)
 	key := fs.String("key", seal.PrivKeyFile, "private key file")
 	out := fs.String("out", "qvault-proofs", "folder for proof files")
+	trust := fs.String("trust", "", "folder of trusted root certificates for PDF signatures (e.g. CCA India roots)")
+	py := fs.String("python", envOr("QVAULT_PYTHON", "python"), "Python with pyHanko installed")
+	noPDF := fs.Bool("no-pdf-check", false, "seal PDFs without checking their signatures")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
 		return fmt.Errorf("seal needs exactly one folder")
@@ -68,12 +73,28 @@ func sealCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	n, err := seal.SealDir(k, fs.Arg(0), *out)
+	var checker seal.PDFChecker
+	if !*noPDF {
+		checker = pdfcheck.Checker{Python: *py, TrustDir: *trust}
+	}
+	res, err := seal.SealDir(context.Background(), k, fs.Arg(0), *out, checker)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Sealed %d files. Proofs in %s\n", n, *out)
+	for _, r := range res {
+		if r.Validation != nil {
+			fmt.Printf("  %s: %s\n", r.File, r.Validation.Short())
+		}
+	}
+	fmt.Printf("Sealed %d files. Proofs in %s\n", len(res), *out)
 	return nil
+}
+
+func envOr(name, fallback string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return fallback
 }
 
 func verify(args []string) error {
@@ -87,11 +108,14 @@ func verify(args []string) error {
 	if err != nil {
 		return err
 	}
-	s, err := seal.VerifyFile(pub, fs.Arg(0), fs.Arg(1))
+	p, err := seal.VerifyFile(pub, fs.Arg(0), fs.Arg(1))
 	if err != nil {
 		fmt.Println("INVALID:", err)
 		os.Exit(1)
 	}
-	fmt.Printf("VALID: file is unchanged since %s (sealer's clock); quantum-safe seal is genuine\n", s.SealedAt)
+	fmt.Printf("VALID: file is unchanged since %s (sealer's clock); quantum-safe seal is genuine\n", p.Seal.SealedAt)
+	if v := p.Validation; v != nil {
+		fmt.Printf("PDF signatures when sealed (%s, %s): %s\n", v.Tool, v.CheckedAt, v.Short())
+	}
 	return nil
 }

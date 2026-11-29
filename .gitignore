@@ -5,3 +5,7 @@
 *.exe
 /qvault
 qvault-proofs/
+
+# Python helper environment
+.venv/
+__pycache__/
