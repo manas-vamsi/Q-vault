@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"flag"
 	"fmt"
 	"os"
@@ -77,24 +78,34 @@ func sealCmd(args []string) error {
 	py := fs.String("python", envOr("QVAULT_PYTHON", "python"), "Python with pyHanko installed")
 	noPDF := fs.Bool("no-pdf-check", false, "seal PDFs without checking their signatures")
 	tsaURL := fs.String("tsa", "", "RFC 3161 Time-Stamp Authority URL for a trusted seal date (only a hash is sent)")
+	tsaRoots := fs.String("tsa-roots", "", "folder of trusted timestamp-authority root certificates (default: system trust store)")
 	chain := fs.String("chain", "", "chain log linking every batch (default: qvault.chain next to the key)")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
 		return fmt.Errorf("seal needs exactly one folder")
 	}
+	if *chain == "" {
+		*chain = filepath.Join(filepath.Dir(*key), chainFile)
+	}
+	for _, f := range []string{*key, *chain} {
+		if inside(f, fs.Arg(0)) {
+			return fmt.Errorf("%s is inside the folder being sealed; keep keys and the chain outside it", f)
+		}
+	}
 	k, err := seal.LoadPrivateKey(*key)
 	if err != nil {
 		return err
-	}
-	if *chain == "" {
-		*chain = filepath.Join(filepath.Dir(*key), chainFile)
 	}
 	opts := seal.Options{ChainFile: *chain}
 	if !*noPDF {
 		opts.PDF = pdfcheck.Checker{Python: *py, TrustDir: *trust}
 	}
 	if *tsaURL != "" {
-		opts.TSA = tsa.Client{URL: *tsaURL}
+		roots, err := tsa.LoadRoots(*tsaRoots)
+		if err != nil {
+			return err
+		}
+		opts.TSA = tsa.Client{URL: *tsaURL, Roots: roots}
 	} else {
 		fmt.Println("note: no -tsa given, so the seal date comes only from this computer's clock")
 	}
@@ -106,7 +117,7 @@ func sealCmd(args []string) error {
 	}
 	for _, r := range res {
 		if r.Validation != nil {
-			fmt.Printf("  %s: %s\n", r.File, r.Validation.Short())
+			fmt.Printf("  %s: %s\n", pdfcheck.Clean(r.File), r.Validation.Short())
 		}
 	}
 	fmt.Printf("Sealed %d files. Proofs in %s. Batch added to chain %s\n", len(res), *out, *chain)
@@ -121,6 +132,7 @@ func verifyChain(args []string) error {
 	tsaRoots := fs.String("tsa-roots", "", "folder of trusted timestamp-authority root certificates (default: system trust store)")
 	chain := fs.String("chain", chainFile, "chain log to check")
 	anchors := fs.String("anchors", "", "public-log receipts (default: .anchors next to the chain)")
+	requireLog := fs.Bool("require-public-log", false, "fail if the chain head has no public-log receipt")
 	fs.Parse(args)
 	if *anchors == "" {
 		*anchors = anchorsFor(*chain)
@@ -141,7 +153,10 @@ func verifyChain(args []string) error {
 	fmt.Printf("CHAIN OK: %d batches, all linked and signed (%d with trusted timestamps)\n", rep.Seals, rep.Timestamps)
 	fmt.Printf("Chain head: %x\n", rep.Head)
 	if _, err := os.Stat(*anchors); err != nil {
-		fmt.Println("Public log: not published yet (run: qvault publish)")
+		fmt.Println("WARNING: no public-log receipts found, so this chain is not publicly fixed (run: qvault publish)")
+		if *requireLog {
+			os.Exit(1)
+		}
 		return nil
 	}
 	ar, err := seal.VerifyAnchors(*chain, *anchors, rekor.PublicKey())
@@ -149,12 +164,27 @@ func verifyChain(args []string) error {
 		fmt.Println("CHAIN BROKEN:", err)
 		os.Exit(1)
 	}
-	fmt.Printf("Public log: OK, %d receipts; batches #0-#%d are fixed in the public log since %s\n",
+	fmt.Printf("Public log: OK, %d receipts; batches #0-#%d were fixed in the public log by %s\n",
 		ar.Anchors, ar.LastSeq, ar.LastTime.Format(time.RFC3339))
 	if uint64(rep.Seals-1) > ar.LastSeq {
-		fmt.Printf("  (batches after #%d are not published yet: run qvault publish)\n", ar.LastSeq)
+		fmt.Printf("WARNING: batches after #%d are not published yet (run: qvault publish)\n", ar.LastSeq)
+		if *requireLog {
+			os.Exit(1)
+		}
 	}
+	fmt.Println("Tip: keep a copy of the anchors file or chain head somewhere else (e.g. with an auditor).")
 	return nil
+}
+
+// inside reports whether path is in (or is) folder dir.
+func inside(path, dir string) bool {
+	ap, err1 := filepath.Abs(path)
+	ad, err2 := filepath.Abs(dir)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(ad, ap)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func anchorsFor(chain string) string {
@@ -192,7 +222,12 @@ func verify(args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ExitOnError)
 	pubPath := fs.String("pub", seal.PubKeyFile, "sealer's public key file")
 	tsaRoots := fs.String("tsa-roots", "", "folder of trusted timestamp-authority root certificates (default: system trust store)")
+	chain := fs.String("chain", chainFile, "seal chain to check the proof against")
+	anchors := fs.String("anchors", "", "public-log receipts (default: .anchors next to the chain)")
 	fs.Parse(args)
+	if *anchors == "" {
+		*anchors = anchorsFor(*chain)
+	}
 	if fs.NArg() != 2 {
 		return fmt.Errorf("verify needs <file> <proof>")
 	}
@@ -215,9 +250,42 @@ func verify(args []string) error {
 	} else {
 		fmt.Printf("VALID: file is unchanged since %s (sealer's clock, no trusted timestamp); quantum-safe seal is genuine\n", p.Seal.SealedAt)
 	}
-	fmt.Printf("Batch #%d in the seal chain\n", p.Seal.Seq)
+	fmt.Printf("Sealed as: %s\n", pdfcheck.Clean(p.File))
+	checkInChain(pub, roots, p, *chain, *anchors)
 	if v := p.Validation; v != nil {
 		fmt.Printf("PDF signatures when sealed (%s, %s): %s\n", v.Tool, v.CheckedAt, v.Short())
 	}
 	return nil
+}
+
+// checkInChain reports whether the proof's batch is in a valid chain and when
+// the public log fixed it. A proof whose batch isn't in the chain is INVALID;
+// with no chain file at hand the check is reported as skipped.
+func checkInChain(pub *seal.PublicKey, roots *x509.CertPool, p *seal.Proof, chain, anchors string) {
+	if _, err := os.Stat(chain); err != nil {
+		fmt.Printf("Batch #%d (not checked against a chain: %s not found; use -chain)\n", p.Seal.Seq, chain)
+		return
+	}
+	if _, err := seal.VerifyChain(pub, chain, roots); err != nil {
+		fmt.Println("INVALID: chain broken:", err)
+		os.Exit(1)
+	}
+	if err := seal.ChainHas(chain, &p.Seal); err != nil {
+		fmt.Println("INVALID:", err)
+		os.Exit(1)
+	}
+	if _, err := os.Stat(anchors); err != nil {
+		fmt.Printf("Batch #%d is in the chain (no public-log receipts found)\n", p.Seal.Seq)
+		return
+	}
+	ar, err := seal.VerifyAnchors(chain, anchors, rekor.PublicKey())
+	if err != nil {
+		fmt.Println("INVALID: chain broken:", err)
+		os.Exit(1)
+	}
+	if at, ok := ar.PublicSince(p.Seal.Seq); ok {
+		fmt.Printf("Batch #%d is in the chain and was fixed in the public log by %s\n", p.Seal.Seq, at.Format(time.RFC3339))
+	} else {
+		fmt.Printf("Batch #%d is in the chain (not published to the public log yet)\n", p.Seal.Seq)
+	}
 }

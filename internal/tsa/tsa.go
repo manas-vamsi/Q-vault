@@ -13,6 +13,7 @@ import (
 	"crypto/rand"
 	"crypto/sha512"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -28,7 +29,22 @@ import (
 	"github.com/digitorus/timestamp"
 )
 
-const maxResponse = 1 << 20 // 1 MiB is far above any real TSA reply
+const (
+	maxResponse = 1 << 20 // 1 MiB is far above any real TSA reply
+	// maxSkew is how far a fresh timestamp may differ from our clock.
+	maxSkew = 10 * time.Minute
+)
+
+var oidExtKeyUsage = asn1.ObjectIdentifier{2, 5, 29, 37}
+
+// HTTPClient is the client used for TSA and log requests: bounded time and
+// no redirects (a redirect could send our request to another host).
+var HTTPClient = &http.Client{
+	Timeout: 60 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return errors.New("redirects are not followed")
+	},
+}
 
 // Info is what a verified timestamp proves.
 type Info struct {
@@ -36,13 +52,18 @@ type Info struct {
 	TSA  string // subject of the TSA's signing certificate
 }
 
-// Client requests timestamps from one TSA URL.
+// Client requests timestamps from one TSA URL. Roots must trust the TSA:
+// every token is fully verified before it is used, so a wrong or hostile
+// server can never put a bad token into a seal.
 type Client struct {
-	URL  string
-	HTTP *http.Client // nil means http.DefaultClient
+	URL   string
+	Roots *x509.CertPool
+	HTTP  *http.Client // nil means HTTPClient
+	Now   func() time.Time
 }
 
-// Stamp asks the TSA to timestamp SHA-384(data) and returns the token (DER).
+// Stamp asks the TSA to timestamp SHA-384(data) and returns the verified
+// token (DER).
 func (c Client) Stamp(ctx context.Context, data []byte) ([]byte, error) {
 	nonce, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 64))
 	if err != nil {
@@ -61,7 +82,7 @@ func (c Client) Stamp(ctx context.Context, data []byte) ([]byte, error) {
 	hr.Header.Set("Content-Type", "application/timestamp-query")
 	hc := c.HTTP
 	if hc == nil {
-		hc = http.DefaultClient
+		hc = HTTPClient
 	}
 	resp, err := hc.Do(hr)
 	if err != nil {
@@ -82,8 +103,16 @@ func (c Client) Stamp(ctx context.Context, data []byte) ([]byte, error) {
 	if ts.Nonce == nil || ts.Nonce.Cmp(nonce) != 0 {
 		return nil, errors.New("TSA reply does not answer our request (nonce mismatch)")
 	}
-	if err := checkImprint(ts, data); err != nil {
-		return nil, err
+	info, err := Verify(ts.RawToken, data, c.Roots)
+	if err != nil {
+		return nil, fmt.Errorf("TSA %s: %w", c.URL, err)
+	}
+	now := time.Now()
+	if c.Now != nil {
+		now = c.Now()
+	}
+	if d := info.Time.Sub(now); d > maxSkew || d < -maxSkew {
+		return nil, fmt.Errorf("TSA time %s is too far from this computer's clock %s", info.Time, now.UTC())
 	}
 	return ts.RawToken, nil
 }
@@ -93,6 +122,10 @@ func (c Client) Stamp(ctx context.Context, data []byte) ([]byte, error) {
 // The chain is checked at the stamped time, so later certificate expiry
 // doesn't invalidate an old timestamp.
 func Verify(token, data []byte, roots *x509.CertPool) (Info, error) {
+	if roots == nil {
+		// pkcs7 skips the whole chain check for nil roots: never allow that.
+		return Info{}, errors.New("no trusted timestamp-authority roots given")
+	}
 	ts, err := timestamp.Parse(token)
 	if err != nil {
 		return Info{}, fmt.Errorf("timestamp unreadable or badly signed: %w", err)
@@ -121,7 +154,25 @@ func Verify(token, data []byte, roots *x509.CertPool) (Info, error) {
 	}); err != nil {
 		return Info{}, fmt.Errorf("timestamp authority not trusted: %w", err)
 	}
+	if err := checkTSAUsage(signer); err != nil {
+		return Info{}, err
+	}
 	return Info{Time: ts.Time.UTC(), TSA: signer.Subject.String()}, nil
+}
+
+// checkTSAUsage enforces RFC 3161 section 2.3: the signing certificate's
+// extended key usage is critical and is time-stamping only. (Go's chain check
+// alone would accept a certificate with no EKU at all.)
+func checkTSAUsage(c *x509.Certificate) error {
+	if len(c.ExtKeyUsage) != 1 || c.ExtKeyUsage[0] != x509.ExtKeyUsageTimeStamping || len(c.UnknownExtKeyUsage) != 0 {
+		return errors.New("timestamp certificate is not a dedicated time-stamping certificate")
+	}
+	for _, e := range c.Extensions {
+		if e.Id.Equal(oidExtKeyUsage) && e.Critical {
+			return nil
+		}
+	}
+	return errors.New("timestamp certificate's key usage is not marked critical")
 }
 
 func checkImprint(ts *timestamp.Timestamp, data []byte) error {

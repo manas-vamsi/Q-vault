@@ -71,7 +71,7 @@ func setup(t *testing.T) (pub *PublicKey, docs, proofs, keyDir string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := SealDir(context.Background(), sk, docs, proofs, Options{PDF: fakeChecker{}, TSA: tsa.Client{URL: srv.URL}})
+	res, err := SealDir(context.Background(), sk, docs, proofs, Options{PDF: fakeChecker{}, TSA: tsa.Client{URL: srv.URL, Roots: srv.Roots}})
 	if err != nil || len(res) != 3 || res[0].Validation == nil {
 		t.Fatalf("SealDir = %+v, %v; want 3 checked files", res, err)
 	}
@@ -197,5 +197,20 @@ func TestSealDirEdgeCases(t *testing.T) {
 	time.Sleep(1100 * time.Millisecond) // new second -> new batch id
 	if _, err := SealDir(context.Background(), k, docs, out, Options{}); err != nil {
 		t.Fatalf("re-sealing unchanged folder failed: %v", err)
+	}
+}
+
+func TestRenamedProofFails(t *testing.T) {
+	pub, docs, proofs, _ := setup(t)
+	pf := proofFor(t, proofs, "hr/nda.pdf")
+	var p Proof
+	b, _ := os.ReadFile(pf)
+	json.Unmarshal(b, &p)
+	p.File = "hr/someone-elses-deed.pdf" // claim the proof is for another document
+	bad := filepath.Join(t.TempDir(), "bad"+ProofExt)
+	b, _ = json.Marshal(p)
+	os.WriteFile(bad, b, 0o644)
+	if _, err := verifyT(pub, filepath.Join(docs, "hr", "nda.pdf"), bad); err == nil {
+		t.Fatal("proof with edited file name verified")
 	}
 }

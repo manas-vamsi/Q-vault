@@ -44,6 +44,14 @@ kBbmLSGtks4L3qX6yYY0zufBnhC8Ur/iy55GhWP/9A/bY2LhC30M9+RYtw==
 
 const maxResponse = 1 << 20
 
+// httpClient bounds request time and refuses redirects to other hosts.
+var httpClient = &http.Client{
+	Timeout: 60 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return errors.New("redirects are not followed")
+	},
+}
+
 // Entry is Rekor's receipt for one log entry, stored as returned.
 type Entry struct {
 	UUID           string `json:"uuid"`
@@ -141,7 +149,7 @@ func (c Client) Publish(ctx context.Context, data []byte) (*Entry, error) {
 	hr.Header.Set("Content-Type", "application/json")
 	hc := c.HTTP
 	if hc == nil {
-		hc = http.DefaultClient
+		hc = httpClient
 	}
 	resp, err := hc.Do(hr)
 	if err != nil {
@@ -153,11 +161,15 @@ func (c Client) Publish(ctx context.Context, data []byte) (*Entry, error) {
 		return nil, fmt.Errorf("read log reply: %w", err)
 	}
 	if resp.StatusCode != http.StatusCreated {
-		return nil, fmt.Errorf("public log answered HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		msg := strings.TrimSpace(string(body))
+		if len(msg) > 300 {
+			msg = msg[:300] + "..."
+		}
+		return nil, fmt.Errorf("public log answered HTTP %d: %s", resp.StatusCode, msg)
 	}
 	var entries map[string]Entry
 	if err := json.Unmarshal(body, &entries); err != nil || len(entries) != 1 {
-		return nil, fmt.Errorf("unexpected log reply: %s", body)
+		return nil, errors.New("unexpected reply from public log")
 	}
 	var e Entry
 	for uuid, v := range entries {

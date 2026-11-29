@@ -84,9 +84,15 @@ func WriteKeyPair(dir string, k *PrivateKey) error {
 	}); err != nil {
 		return err
 	}
-	return writeNew(filepath.Join(dir, PubKeyFile), 0o644, keyFile{
+	err = writeNew(filepath.Join(dir, PubKeyFile), 0o644, keyFile{
 		Format: pubFormat, MLDSA87: pub.mldsa.Bytes(), SLHParam: slhParam.String(), SLHDSA: slhPub,
 	})
+	if err != nil {
+		// Don't leave a lone private key that blocks the next keygen. Nothing
+		// was ever sealed with it, so removing it loses nothing.
+		os.Remove(filepath.Join(dir, PrivKeyFile))
+	}
+	return err
 }
 
 // LoadPrivateKey reads a key written by WriteKeyPair.

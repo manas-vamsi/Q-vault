@@ -20,7 +20,7 @@ func sealedChain(t *testing.T) (pub *PublicKey, chain string, roots *tsatest.Ser
 	docs := t.TempDir()
 	os.WriteFile(filepath.Join(docs, "a.txt"), []byte("a"), 0o644)
 	chain = filepath.Join(t.TempDir(), "qvault.chain")
-	opts := Options{TSA: tsa.Client{URL: srv.URL}, ChainFile: chain}
+	opts := Options{TSA: tsa.Client{URL: srv.URL, Roots: srv.Roots}, ChainFile: chain}
 	for i := 0; i < 3; i++ {
 		if _, err := SealDir(context.Background(), k, docs, filepath.Join(t.TempDir(), "p"), opts); err != nil {
 			t.Fatal(err)
@@ -77,4 +77,55 @@ func TestChainLockBlocksSecondSealer(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "another seal is running") {
 		t.Fatalf("got %v", err)
 	}
+}
+
+func TestChainRobustness(t *testing.T) {
+	k, _ := GenerateKey()
+	docs := t.TempDir()
+	os.WriteFile(filepath.Join(docs, "a.txt"), []byte("a"), 0o644)
+	chain := filepath.Join(t.TempDir(), "qvault.chain")
+	sealOnce := func() error {
+		_, err := SealDir(context.Background(), k, docs, filepath.Join(t.TempDir(), "p"), Options{ChainFile: chain})
+		return err
+	}
+	if err := sealOnce(); err != nil {
+		t.Fatal(err)
+	}
+	good, _ := os.ReadFile(chain)
+
+	t.Run("torn last line is reported, not glued onto", func(t *testing.T) {
+		os.WriteFile(chain, append(append([]byte{}, good...), []byte(`{"seq":1,"pre`)...), 0o644)
+		if err := sealOnce(); err == nil || !strings.Contains(err.Error(), "incomplete") {
+			t.Fatalf("got %v", err)
+		}
+		os.WriteFile(chain, good, 0o644)
+	})
+
+	t.Run("blank lines are ignored", func(t *testing.T) {
+		os.WriteFile(chain, append(append([]byte{}, good...), '\n'), 0o644)
+		if _, err := VerifyChain(k.Public(), chain, nil); err != nil {
+			t.Fatal(err)
+		}
+		os.WriteFile(chain, good, 0o644)
+	})
+
+	t.Run("head from another key is not extended", func(t *testing.T) {
+		other, _ := GenerateKey()
+		_, err := SealDir(context.Background(), other, docs, filepath.Join(t.TempDir(), "p"), Options{ChainFile: chain})
+		if err == nil || !strings.Contains(err.Error(), "not a valid seal from this key") {
+			t.Fatalf("got %v", err)
+		}
+	})
+
+	t.Run("ChainHas", func(t *testing.T) {
+		seals, _ := readChain(chain)
+		if err := ChainHas(chain, &seals[0]); err != nil {
+			t.Fatal(err)
+		}
+		forged := seals[0]
+		forged.Leaves++
+		if err := ChainHas(chain, &forged); err == nil {
+			t.Fatal("forged seal reported as in chain")
+		}
+	})
 }

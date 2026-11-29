@@ -72,7 +72,28 @@ type AnchorReport struct {
 	Anchors  int
 	LastSeq  uint64    // newest batch covered by the public log
 	LastTime time.Time // when the log recorded it
+	points   []anchorPoint
 }
+
+type anchorPoint struct {
+	seq uint64
+	at  time.Time
+}
+
+// PublicSince returns when batch seq was first fixed in the public log
+// (the first anchor at or after it; earlier batches are covered through the
+// chain links). ok is false if no anchor covers it yet.
+func (r AnchorReport) PublicSince(seq uint64) (at time.Time, ok bool) {
+	for _, p := range r.points {
+		if p.seq >= seq {
+			return p.at, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// anchorSkew allows for clock differences between the sealer and the log.
+const anchorSkew = 10 * time.Minute
 
 // VerifyAnchors checks every receipt in anchorsFile against the chain: the
 // anchored head must equal the chain's seal at that position, and the receipt
@@ -101,8 +122,15 @@ func VerifyAnchors(chainFile, anchorsFile string, logKey *ecdsa.PublicKey) (Anch
 		if err != nil {
 			return rep, fmt.Errorf("anchor %d: %w", i, err)
 		}
+		if sealed, err := time.Parse(time.RFC3339, seals[a.Seq].SealedAt); err != nil || info.Time.Add(anchorSkew).Before(sealed) {
+			return rep, fmt.Errorf("anchor %d: public log time is before batch #%d was sealed", i, a.Seq)
+		}
+		if info.Time.Before(rep.LastTime) {
+			return rep, fmt.Errorf("anchor %d: public log time goes backwards", i)
+		}
 		rep.Anchors++
 		rep.LastSeq, rep.LastTime = a.Seq, info.Time
+		rep.points = append(rep.points, anchorPoint{a.Seq, info.Time})
 	}
 	return rep, nil
 }

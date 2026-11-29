@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"crypto/sha512"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -31,8 +32,8 @@ import (
 const (
 	// Context is bound into both signatures so they can't be reused elsewhere.
 	Context     = "qvault-seal/v3"
-	proofFormat = "qvault-proof/v3"
-	leafDomain  = "qvault-leaf/v2\n"
+	proofFormat = "qvault-proof/v4"
+	leafDomain  = "qvault-leaf/v3\n"
 	ProofExt    = ".qvproof"
 )
 
@@ -110,14 +111,17 @@ func (s *Seal) Hash() []byte {
 	return h[:]
 }
 
-// leafDigest binds a file's hash and its validation evidence into one leaf.
-func leafDigest(fileSHA []byte, v *pdfcheck.Result) ([]byte, error) {
+// leafDigest binds a file's name, hash and validation evidence into one leaf.
+// The name is length-prefixed so it can't run into the next field.
+func leafDigest(name string, fileSHA []byte, v *pdfcheck.Result) ([]byte, error) {
 	vb, err := json.Marshal(v)
 	if err != nil {
 		return nil, fmt.Errorf("encode validation: %w", err)
 	}
 	h := sha512.New384()
 	h.Write([]byte(leafDomain))
+	h.Write(binary.BigEndian.AppendUint32(nil, uint32(len(name))))
+	h.Write([]byte(name))
 	h.Write(fileSHA)
 	h.Write(vb)
 	return h.Sum(nil), nil
@@ -167,7 +171,7 @@ func SealDir(ctx context.Context, k *PrivateKey, dir, outDir string, opts Option
 		if fileSHA[i], err = hashFile(filepath.Join(dir, filepath.FromSlash(rel))); err != nil {
 			return nil, err
 		}
-		if leaves[i], err = leafDigest(fileSHA[i], checks[rel]); err != nil {
+		if leaves[i], err = leafDigest(rel, fileSHA[i], checks[rel]); err != nil {
 			return nil, err
 		}
 	}
@@ -183,6 +187,13 @@ func SealDir(ctx context.Context, k *PrivateKey, dir, outDir string, opts Option
 		return nil, err
 	}
 	defer ch.close()
+	// Never extend a head we didn't sign: a tampered chain file would
+	// otherwise silently become the base for new seals.
+	if ch.last != nil {
+		if err := verifySeal(k.Public(), ch.last); err != nil {
+			return nil, fmt.Errorf("chain head (batch #%d) is not a valid seal from this key: %w", ch.last.Seq, err)
+		}
+	}
 	seq, prev := ch.next()
 	s, paths, err := SealDigests(ctx, k, leaves, time.Now(), opts.TSA, seq, prev)
 	if err != nil {
@@ -290,7 +301,7 @@ func verifyFile(pub *PublicKey, filePath, proofPath string) (*Proof, error) {
 	if !bytes.Equal(d, p.SHA384) {
 		return nil, errors.New("file has changed since it was sealed")
 	}
-	leaf, err := leafDigest(d, p.Validation)
+	leaf, err := leafDigest(p.File, d, p.Validation)
 	if err != nil {
 		return nil, err
 	}

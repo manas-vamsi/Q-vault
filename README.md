@@ -85,6 +85,8 @@ go build -o qvault ./cmd/qvault
 
 `-tsa` adds a trusted date from an RFC 3161 Time-Stamp Authority (only a hash is sent). `verify` checks it against the system trust store, or `-tsa-roots <folder>`.
 
+The PDF helper runs Python in isolated mode (`-I`), so install pyHanko in a virtual environment as shown, not with `pip --user`.
+
 `-trust` points to a folder of root certificates (for example CCA India roots). Without it, PDF signatures are still checked for integrity but reported as not trusted. Use `-no-pdf-check` to skip PDF checks.
 
 ---

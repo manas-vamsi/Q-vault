@@ -13,7 +13,7 @@ import (
 func TestStampAndVerify(t *testing.T) {
 	srv := tsatest.New(t)
 	data := []byte("merkle root bytes")
-	token, err := tsa.Client{URL: srv.URL}.Stamp(context.Background(), data)
+	token, err := tsa.Client{URL: srv.URL, Roots: srv.Roots}.Stamp(context.Background(), data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,6 +34,7 @@ func TestStampAndVerify(t *testing.T) {
 		{"different data", []byte("other root"), srv.Roots},
 		{"untrusted TSA", data, x509.NewCertPool()},
 		{"other TSA's roots", data, tsatest.New(t).Roots},
+		{"no roots at all", data, nil},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -50,6 +51,25 @@ func TestStampAndVerify(t *testing.T) {
 			t.Fatal("corrupted token verified")
 		}
 	})
+}
+
+func TestTSAWithoutTimeStampingUsageRejected(t *testing.T) {
+	srv := tsatest.NewWithoutEKU(t)
+	_, err := tsa.Client{URL: srv.URL, Roots: srv.Roots}.Stamp(context.Background(), []byte("x"))
+	if err == nil {
+		t.Fatal("token from a certificate without time-stamping usage was accepted")
+	}
+}
+
+func TestStampRejectsUntrustedOrSkewedTSA(t *testing.T) {
+	srv := tsatest.New(t)
+	if _, err := (tsa.Client{URL: srv.URL, Roots: x509.NewCertPool()}).Stamp(context.Background(), []byte("x")); err == nil {
+		t.Fatal("untrusted TSA accepted at seal time")
+	}
+	future := func() time.Time { return time.Now().Add(time.Hour) }
+	if _, err := (tsa.Client{URL: srv.URL, Roots: srv.Roots, Now: future}).Stamp(context.Background(), []byte("x")); err == nil {
+		t.Fatal("TSA time far from local clock accepted")
+	}
 }
 
 func TestStampUnreachableTSA(t *testing.T) {

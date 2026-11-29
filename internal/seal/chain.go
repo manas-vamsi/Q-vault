@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"time"
 )
@@ -88,10 +89,16 @@ func readChain(path string) ([]Seal, error) {
 		return nil, fmt.Errorf("open chain: %w", err)
 	}
 	defer f.Close()
+	if err := endsWithNewline(f); err != nil {
+		return nil, fmt.Errorf("chain %s: %w", path, err)
+	}
 	var seals []Seal
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64<<10), maxChainLine)
 	for line := 1; sc.Scan(); line++ {
+		if len(bytes.TrimSpace(sc.Bytes())) == 0 {
+			continue
+		}
 		var s Seal
 		if err := json.Unmarshal(sc.Bytes(), &s); err != nil {
 			return nil, fmt.Errorf("chain line %d unreadable: %w", line, err)
@@ -102,6 +109,38 @@ func readChain(path string) ([]Seal, error) {
 		return nil, fmt.Errorf("read chain: %w", err)
 	}
 	return seals, nil
+}
+
+// endsWithNewline detects a last line cut off by a crash or full disk, which
+// a later append would otherwise glue onto. The fix is manual on purpose:
+// remove the incomplete last line (its seal's proofs were never written).
+func endsWithNewline(f *os.File) error {
+	st, err := f.Stat()
+	if err != nil || st.Size() == 0 {
+		return err
+	}
+	last := make([]byte, 1)
+	if _, err := f.ReadAt(last, st.Size()-1); err != nil {
+		return err
+	}
+	if last[0] != '\n' {
+		return errors.New("last line is incomplete (interrupted write?); remove that line and retry")
+	}
+	_, err = f.Seek(0, io.SeekStart)
+	return err
+}
+
+// ChainHas reports whether seal s is the chain's batch at s.Seq. Run
+// VerifyChain on the same file to trust the chain itself.
+func ChainHas(chainFile string, s *Seal) error {
+	seals, err := readChain(chainFile)
+	if err != nil {
+		return err
+	}
+	if s.Seq >= uint64(len(seals)) || !bytes.Equal(seals[s.Seq].Hash(), s.Hash()) {
+		return fmt.Errorf("batch #%d of this proof is not in chain %s", s.Seq, chainFile)
+	}
+	return nil
 }
 
 // ChainReport summarises a verified chain.
@@ -124,7 +163,7 @@ func VerifyChain(pub *PublicKey, path string, tsaRoots *x509.CertPool) (ChainRep
 	}
 	var rep ChainReport
 	var prevHash []byte
-	var lastTS time.Time
+	var lastTS, lastSealed time.Time
 	for i := range seals {
 		s := &seals[i]
 		if s.Seq != uint64(i) {
@@ -136,6 +175,11 @@ func VerifyChain(pub *PublicKey, path string, tsaRoots *x509.CertPool) (ChainRep
 		if err := verifySeal(pub, s); err != nil {
 			return rep, fmt.Errorf("seal #%d: %w", i, err)
 		}
+		sealed, err := time.Parse(time.RFC3339, s.SealedAt)
+		if err != nil || sealed.Before(lastSealed) {
+			return rep, fmt.Errorf("seal #%d: sealing time %q is invalid or earlier than the previous seal", i, s.SealedAt)
+		}
+		lastSealed = sealed
 		info, err := checkTimestamp(s, tsaRoots)
 		if err != nil {
 			return rep, fmt.Errorf("seal #%d: %w", i, err)

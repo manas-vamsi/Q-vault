@@ -25,8 +25,14 @@ type Server struct {
 	Roots *x509.CertPool
 }
 
-// New starts a fake TSA that is stopped when the test ends.
-func New(t *testing.T) *Server {
+// New starts a well-formed fake TSA that is stopped when the test ends.
+func New(t *testing.T) *Server { return start(t, true) }
+
+// NewWithoutEKU starts a fake TSA whose certificate lacks the time-stamping
+// usage, which verifiers must reject.
+func NewWithoutEKU(t *testing.T) *Server { return start(t, false) }
+
+func start(t *testing.T, eku bool) *Server {
 	t.Helper()
 	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	ca := mustCert(t, &x509.Certificate{
@@ -35,12 +41,17 @@ func New(t *testing.T) *Server {
 		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
 	}, nil, &caKey.PublicKey, caKey)
 	tsaKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	cert := mustCert(t, &x509.Certificate{
+	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "Test TSA"},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
-		KeyUsage:    x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageTimeStamping},
-	}, ca, &tsaKey.PublicKey, caKey)
+		KeyUsage: x509.KeyUsageDigitalSignature,
+	}
+	if eku {
+		// RFC 3161: critical EKU extension containing only id-kp-timeStamping.
+		val, _ := asn1.Marshal([]asn1.ObjectIdentifier{{1, 3, 6, 1, 5, 5, 7, 3, 8}})
+		tmpl.ExtraExtensions = []pkix.Extension{{Id: asn1.ObjectIdentifier{2, 5, 29, 37}, Critical: true, Value: val}}
+	}
+	cert := mustCert(t, tmpl, ca, &tsaKey.PublicKey, caKey)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)

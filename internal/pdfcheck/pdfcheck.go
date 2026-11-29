@@ -8,11 +8,14 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
+	"unicode"
 )
 
 //go:embed validate.py
@@ -49,33 +52,78 @@ type Checker struct {
 	TrustDir string
 }
 
-// Check validates all given PDFs in one helper run, keyed by input path.
+const (
+	batchTimeout   = 30 * time.Second // plus perFileBudget per PDF
+	perFileBudget  = 5 * time.Second
+	perFileTimeout = 60 * time.Second // when re-checking one PDF alone
+	maxStdout      = 64 << 20
+	maxStderr      = 64 << 10
+)
+
+// Check validates all given PDFs, keyed by input path. It first checks them
+// in one helper run; if that run crashes or times out (e.g. one hostile PDF),
+// each PDF is re-checked alone so a bad file only affects its own result.
 func (c Checker) Check(ctx context.Context, paths []string) (map[string]*Result, error) {
 	trust, err := trustFiles(c.TrustDir)
 	if err != nil {
 		return nil, err
 	}
-	tmp, err := os.CreateTemp("", "qvault-validate-*.py")
+	// A private (0700) directory: Python puts the script's folder first on
+	// its import path, so a shared temp folder would let other users plant
+	// modules. -I below also ignores PYTHONPATH and user site-packages.
+	dir, err := os.MkdirTemp("", "qvault-pdfcheck-")
 	if err != nil {
-		return nil, fmt.Errorf("write PDF helper: %w", err)
+		return nil, fmt.Errorf("PDF helper dir: %w", err)
 	}
-	defer os.Remove(tmp.Name())
-	_, err = tmp.Write(script)
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
+	defer os.RemoveAll(dir)
+	scriptPath := filepath.Join(dir, "validate.py")
+	if err := os.WriteFile(scriptPath, script, 0o600); err != nil {
 		return nil, fmt.Errorf("write PDF helper: %w", err)
 	}
 
+	out, batchErr := c.run(ctx, scriptPath, paths, trust, batchTimeout+time.Duration(len(paths))*perFileBudget)
+	if batchErr == nil {
+		return out, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	out = make(map[string]*Result, len(paths))
+	failed := 0
+	for _, p := range paths {
+		r, err := c.run(ctx, scriptPath, []string{p}, trust, perFileTimeout)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil {
+			failed++
+			out[p] = &Result{
+				Tool: "pyHanko", CheckedAt: time.Now().UTC().Format(time.RFC3339),
+				Signatures: []Signature{}, Error: "PDF check failed or timed out for this file",
+			}
+			continue
+		}
+		out[p] = r[p]
+	}
+	if failed == len(paths) {
+		return nil, batchErr // nothing worked: an environment problem, not a bad PDF
+	}
+	return out, nil
+}
+
+// run executes the helper once with a timeout and bounded output.
+func (c Checker) run(ctx context.Context, scriptPath string, paths, trust []string, timeout time.Duration) (map[string]*Result, error) {
 	req, err := json.Marshal(map[string][]string{"files": paths, "trust": trust})
 	if err != nil {
 		return nil, fmt.Errorf("encode PDF check request: %w", err)
 	}
-	cmd := exec.CommandContext(ctx, c.Python, tmp.Name())
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, c.Python, "-I", scriptPath)
 	cmd.Stdin = bytes.NewReader(req)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	cmd.WaitDelay = 5 * time.Second
+	stdout, stderr := &capped{max: maxStdout}, &capped{max: maxStderr}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("PDF signature check failed (is pyHanko installed for %q?): %w\n%s",
 			c.Python, err, strings.TrimSpace(stderr.String()))
@@ -90,6 +138,19 @@ func (c Checker) Check(ctx context.Context, paths []string) (map[string]*Result,
 		}
 	}
 	return out, nil
+}
+
+// capped is a buffer that fails once more than max bytes are written.
+type capped struct {
+	bytes.Buffer
+	max int
+}
+
+func (c *capped) Write(p []byte) (int, error) {
+	if c.Len()+len(p) > c.max {
+		return 0, errors.New("PDF helper output too large")
+	}
+	return c.Buffer.Write(p)
 }
 
 func trustFiles(dir string) ([]string, error) {
@@ -116,7 +177,7 @@ func trustFiles(dir string) ([]string, error) {
 // Short is a one-line human summary of a result.
 func (r *Result) Short() string {
 	if r.Error != "" {
-		return r.Error
+		return Clean(r.Error)
 	}
 	if len(r.Signatures) == 0 {
 		return "no signatures"
@@ -134,7 +195,18 @@ func (r *Result) Short() string {
 		if who == "" {
 			who = s.Field
 		}
-		parts[i] = fmt.Sprintf("%s: %s", who, state)
+		parts[i] = fmt.Sprintf("%s: %s", Clean(who), state)
 	}
 	return strings.Join(parts, "; ")
+}
+
+// Clean makes untrusted text (from PDFs or proof files) safe to print: control
+// characters, which could fake extra output lines or terminal escapes, become '?'.
+func Clean(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return '?'
+		}
+		return r
+	}, s)
 }

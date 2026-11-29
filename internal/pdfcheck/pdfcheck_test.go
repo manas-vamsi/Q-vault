@@ -76,3 +76,26 @@ func TestMissingPythonIsClearError(t *testing.T) {
 		t.Fatal("expected error")
 	}
 }
+
+func TestOneBadPDFDoesNotBlockOthers(t *testing.T) {
+	py := python(t)
+	dir := t.TempDir()
+	if out, err := exec.Command(py, filepath.Join("testdata", "make_signed_pdf.py"), dir).CombinedOutput(); err != nil {
+		t.Fatalf("make fixture: %v\n%s", err, out)
+	}
+	good := filepath.Join(dir, "signed.pdf")
+	missing := filepath.Join(dir, "does-not-exist.pdf") // helper reports an error result, not a crash
+	res, err := Checker{Python: py}.Check(context.Background(), []string{good, missing})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res[good].Signatures) != 1 || res[missing].Error == "" {
+		t.Fatalf("good=%+v missing=%+v", res[good], res[missing])
+	}
+}
+
+func TestCleanStripsControlCharacters(t *testing.T) {
+	if got := Clean("Evil\n  contract.pdf: valid, trusted\x1b[2J"); got != "Evil?  contract.pdf: valid, trusted?[2J" {
+		t.Fatalf("got %q", got)
+	}
+}
