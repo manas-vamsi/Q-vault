@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/manas-vamsi/Q-vault/internal/pdfcheck"
+	"github.com/manas-vamsi/Q-vault/internal/rekor"
 	"github.com/manas-vamsi/Q-vault/internal/seal"
 	"github.com/manas-vamsi/Q-vault/internal/tsa"
 )
@@ -17,10 +19,11 @@ import (
 const usage = `qvault - quantum-safe document sealing
 
   qvault keygen [-dir .]                                create a sealing key pair
-  qvault seal   [-key qvault.key] [-out qvault-proofs] [-trust certs/] [-python python] [-no-pdf-check] [-tsa URL] <folder>
+  qvault seal   [-key qvault.key] [-out qvault-proofs] [-trust certs/] [-python python] [-no-pdf-check] [-tsa URL]
                 [-chain qvault.chain] <folder>
   qvault verify [-pub qvault.pub] [-tsa-roots certs/] <file> <proof>
-  qvault verify-chain [-pub qvault.pub] [-tsa-roots certs/] [-chain qvault.chain]
+  qvault verify-chain [-pub qvault.pub] [-tsa-roots certs/] [-chain qvault.chain] [-anchors qvault.anchors]
+  qvault publish [-chain qvault.chain] [-anchors qvault.anchors] [-log https://rekor.sigstore.dev]
 `
 
 func main() {
@@ -38,6 +41,8 @@ func main() {
 		err = verify(os.Args[2:])
 	case "verify-chain":
 		err = verifyChain(os.Args[2:])
+	case "publish":
+		err = publish(os.Args[2:])
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
@@ -115,7 +120,11 @@ func verifyChain(args []string) error {
 	pubPath := fs.String("pub", seal.PubKeyFile, "sealer's public key file")
 	tsaRoots := fs.String("tsa-roots", "", "folder of trusted timestamp-authority root certificates (default: system trust store)")
 	chain := fs.String("chain", chainFile, "chain log to check")
+	anchors := fs.String("anchors", "", "public-log receipts (default: .anchors next to the chain)")
 	fs.Parse(args)
+	if *anchors == "" {
+		*anchors = anchorsFor(*chain)
+	}
 	pub, err := seal.LoadPublicKey(*pubPath)
 	if err != nil {
 		return err
@@ -131,6 +140,44 @@ func verifyChain(args []string) error {
 	}
 	fmt.Printf("CHAIN OK: %d batches, all linked and signed (%d with trusted timestamps)\n", rep.Seals, rep.Timestamps)
 	fmt.Printf("Chain head: %x\n", rep.Head)
+	if _, err := os.Stat(*anchors); err != nil {
+		fmt.Println("Public log: not published yet (run: qvault publish)")
+		return nil
+	}
+	ar, err := seal.VerifyAnchors(*chain, *anchors, rekor.PublicKey())
+	if err != nil {
+		fmt.Println("CHAIN BROKEN:", err)
+		os.Exit(1)
+	}
+	fmt.Printf("Public log: OK, %d receipts; batches #0-#%d are fixed in the public log since %s\n",
+		ar.Anchors, ar.LastSeq, ar.LastTime.Format(time.RFC3339))
+	if uint64(rep.Seals-1) > ar.LastSeq {
+		fmt.Printf("  (batches after #%d are not published yet: run qvault publish)\n", ar.LastSeq)
+	}
+	return nil
+}
+
+func anchorsFor(chain string) string {
+	return strings.TrimSuffix(chain, filepath.Ext(chain)) + ".anchors"
+}
+
+func publish(args []string) error {
+	fs := flag.NewFlagSet("publish", flag.ExitOnError)
+	chain := fs.String("chain", chainFile, "chain log whose head to publish")
+	anchors := fs.String("anchors", "", "where to save the receipt (default: .anchors next to the chain)")
+	logURL := fs.String("log", rekor.DefaultURL, "public transparency log (Rekor)")
+	fs.Parse(args)
+	if *anchors == "" {
+		*anchors = anchorsFor(*chain)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	a, err := seal.PublishHead(ctx, *chain, *anchors, *logURL, rekor.Client{URL: *logURL})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Published chain head (batch #%d) to %s: log index %d. Receipt saved in %s\n",
+		a.Seq, *logURL, a.Entry.LogIndex, *anchors)
 	return nil
 }
 

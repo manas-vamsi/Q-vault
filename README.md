@@ -79,6 +79,7 @@ go build -o qvault ./cmd/qvault
 ./qvault keygen                                  # writes qvault.key (secret) and qvault.pub
 ./qvault seal -trust trusted-roots/ -tsa http://timestamp.digicert.com ./documents   # check PDFs, timestamp, seal
 ./qvault verify ./documents/deed.pdf qvault-proofs/deed.pdf.<batch>.qvproof
+./qvault publish                                 # fix the chain head in the public Rekor log (only a hash is sent)
 ./qvault verify-chain                            # check that no past batch was removed or rewritten
 ```
 
@@ -96,7 +97,7 @@ go build -o qvault ./cmd/qvault
 - [ ] RFC 4998 Evidence Record encoding
 - [x] Trusted timestamps (RFC 3161) from any public TSA, bound under the PQC seal
 - [x] Seal chain: every batch links to the previous one (`qvault verify-chain`)
-- [ ] Publish chain heads to a public append-only log (so even a stolen key can't rewrite history)
+- [x] Publish chain heads to a public append-only log (Sigstore Rekor) with offline-verifiable receipts (`qvault publish`)
 - [ ] Evidence renewal scheduler
 - [ ] **Lock:** encrypted folders and quantum-safe sharing (ML-KEM + X25519)
 - [ ] Sealed, tamper-proof access logs

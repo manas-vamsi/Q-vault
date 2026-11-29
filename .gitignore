@@ -13,3 +13,4 @@ __pycache__/
 # local seal chain
 *.chain
 *.chain.lock
+*.anchors
