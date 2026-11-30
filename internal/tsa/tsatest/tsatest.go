@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/pem"
 	"io"
 	"math/big"
 	"net/http"
@@ -21,8 +22,9 @@ import (
 
 // Server is a fake TSA. Roots trusts its CA.
 type Server struct {
-	URL   string
-	Roots *x509.CertPool
+	URL     string
+	Roots   *x509.CertPool
+	RootPEM []byte // the same root, for tools that read certificate files
 }
 
 // New starts a well-formed fake TSA that is stopped when the test ends.
@@ -76,7 +78,7 @@ func start(t *testing.T, eku bool) *Server {
 	t.Cleanup(srv.Close)
 	roots := x509.NewCertPool()
 	roots.AddCert(ca)
-	return &Server{URL: srv.URL, Roots: roots}
+	return &Server{URL: srv.URL, Roots: roots, RootPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw})}
 }
 
 func mustCert(t *testing.T, tmpl, parent *x509.Certificate, pub, signer any) *x509.Certificate {

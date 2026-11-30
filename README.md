@@ -25,7 +25,7 @@ Land records, contracts and regulated records often have to stay provable for **
 | Module | Purpose | Cryptography |
 |---|---|---|
 | 🔏 **Seal** | **Proof:** the document existed at time T, its signature was valid at T, and it is unchanged | SHA-384, Merkle trees, **SLH-DSA (FIPS 205) + ML-DSA (FIPS 204)**, RFC 4998 Evidence Records |
-| 🔐 **Lock** *(planned)* | **Secrecy:** only authorised people can read the document, now and after quantum | **AES-256-GCM** per file, keys wrapped with hybrid **X25519 + ML-KEM (FIPS 203)** |
+| 🔐 **Lock** | **Secrecy:** only authorised people can read the document, now and after quantum | **AES-256-GCM** per file (chunked, tamper-evident), file key wrapped per person with **HPKE (RFC 9180) + hybrid ML-KEM-1024 (FIPS 203) + P-384** |
 
 ### How Seal works
 
@@ -59,7 +59,7 @@ One post-quantum signature covers a whole batch. So large PQC signatures add alm
 | Layer | Technology |
 |---|---|
 | Core engine, CLI, agent, verifier | **Go** (1.24+) |
-| Cryptography | Go standard library (`crypto/mlkem`, SHA-384, X25519, AES-GCM, X.509) + [Cloudflare CIRCL](https://github.com/cloudflare/circl) (ML-DSA, SLH-DSA) |
+| Cryptography | Go standard library (`crypto/mldsa`, `crypto/hpke` with ML-KEM, SHA-384, AES-GCM, X.509) + [Cloudflare CIRCL](https://github.com/cloudflare/circl) (SLH-DSA) |
 | PDF signature validation | **Python + [pyHanko](https://github.com/MatthiasValvekens/pyHanko)**, as an internal helper |
 | Browser verifier | Go compiled to WebAssembly, one offline HTML page |
 | Dashboard *(planned)* | TypeScript + React |
@@ -87,6 +87,17 @@ go build -o qvault ./cmd/qvault
 
 The PDF helper runs Python in isolated mode (`-I`), so install pyHanko in a virtual environment as shown, not with `pip --user`.
 
+**Lock (secrecy):**
+
+```bash
+./qvault lock-keygen -dir keys                      # lock.key (secret) + lock.pub (share it)
+./qvault lock -to keys/lock.pub ./hr-records         # writes qvault-locked/...qvlock; originals untouched
+./qvault share -key keys/lock.key -to auditor.pub qvault-locked/payroll/ravi.txt.qvlock
+./qvault unlock -key keys/lock.key qvault-locked     # writes qvault-unlocked/
+```
+
+Lock gives **secrecy, not authorship**: anyone with your `lock.pub` can make a file you can open, and anyone you share a file with holds its key. Use Seal to prove who produced a document and when. Check key IDs with people out of band; `lock` prints them.
+
 **Browser verifier:** `go run ./cmd/mkverifier` builds `dist/qvault-verifier.html`, a single page that checks a document, its `.ers` proof and the sealer's `qvault.pub` offline in any modern browser. It trusts DigiCert's timestamp root by default; other timestamp roots can be added on the page.
 
 `-trust` points to a folder of root certificates (for example CCA India roots). Without it, PDF signatures are still checked for integrity but reported as not trusted. Use `-no-pdf-check` to skip PDF checks.
@@ -104,7 +115,8 @@ The PDF helper runs Python in isolated mode (`-I`), so install pyHanko in a virt
 - [x] Seal chain: every batch links to the previous one (`qvault verify-chain`)
 - [x] Publish chain heads to a public append-only log (Sigstore Rekor) with offline-verifiable receipts (`qvault publish`)
 - [ ] Evidence renewal scheduler
-- [ ] **Lock:** encrypted folders and quantum-safe sharing (ML-KEM + X25519)
+- [x] **Lock:** quantum-safe encryption of files and folders, and sharing without re-encryption (`qvault lock`, `unlock`, `share`)
+- [ ] Lock: remove access (needs re-encryption), author signatures, keys in HSM/KMS
 - [ ] Sealed, tamper-proof access logs
 - [ ] Connectors (Google Drive, Microsoft 365, Zoho, and others)
 - [x] Offline browser verifier: one self-contained HTML page (Go compiled to WebAssembly), nothing uploaded

@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -97,5 +98,57 @@ func TestOneBadPDFDoesNotBlockOthers(t *testing.T) {
 func TestCleanStripsControlCharacters(t *testing.T) {
 	if got := Clean("Evil\n  contract.pdf: valid, trusted\x1b[2J"); got != "Evil?  contract.pdf: valid, trusted?[2J" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestShortSummaries(t *testing.T) {
+	tests := []struct {
+		name string
+		r    Result
+		want string
+	}{
+		{"read error", Result{Error: "cannot read PDF"}, "cannot read PDF"},
+		{"unsigned", Result{}, "no signatures"},
+		{"trusted", Result{Signatures: []Signature{{Signer: "CN=Registrar", Intact: true, Valid: true, Trusted: true}}}, "CN=Registrar: valid, trusted"},
+		{"untrusted", Result{Signatures: []Signature{{Signer: "CN=X", Intact: true, Valid: true}}}, "valid, NOT trusted"},
+		{"revoked", Result{Signatures: []Signature{{Signer: "CN=X", Intact: true, Valid: true, Trusted: true, Revoked: true}}}, "valid, NOT trusted"},
+		{"tampered", Result{Signatures: []Signature{{Field: "Sig1", Valid: true}}}, "Sig1: BROKEN"},
+		{"two signatures", Result{Signatures: []Signature{{Field: "A"}, {Field: "B"}}}, "A: BROKEN; B: BROKEN"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.r.Short(); !strings.Contains(got, tc.want) {
+				t.Fatalf("Short() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTrustFolder(t *testing.T) {
+	empty := t.TempDir()
+	os.WriteFile(filepath.Join(empty, "readme.txt"), []byte("x"), 0o644)
+	if _, err := trustFiles(empty); err == nil {
+		t.Fatal("folder without certificates accepted")
+	}
+	if _, err := trustFiles(filepath.Join(empty, "missing")); err == nil {
+		t.Fatal("missing folder accepted")
+	}
+	ok := t.TempDir()
+	os.WriteFile(filepath.Join(ok, "cca-root.CER"), []byte("x"), 0o644)
+	if files, err := trustFiles(ok); err != nil || len(files) != 1 {
+		t.Fatalf("got %v, %v", files, err)
+	}
+	if files, err := trustFiles(""); err != nil || len(files) != 0 {
+		t.Fatalf("no trust folder: got %v, %v", files, err)
+	}
+}
+
+func TestCappedOutput(t *testing.T) {
+	c := &capped{max: 4}
+	if _, err := c.Write([]byte("abc")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Write([]byte("de")); err == nil {
+		t.Fatal("write beyond the cap accepted")
 	}
 }

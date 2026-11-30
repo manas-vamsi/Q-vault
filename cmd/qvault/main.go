@@ -25,6 +25,12 @@ const usage = `qvault - quantum-safe document sealing
   qvault verify [-pub qvault.pub] [-tsa-roots certs/] <file> <proof>
   qvault verify-chain [-pub qvault.pub] [-tsa-roots certs/] [-chain qvault.chain] [-anchors qvault.anchors]
   qvault publish [-chain qvault.chain] [-anchors qvault.anchors] [-log https://rekor.sigstore.dev]
+
+  Lock (quantum-safe encryption):
+  qvault lock-keygen [-dir .]
+  qvault lock   [-to lock.pub[,other.pub]] [-out qvault-locked] <file|folder>
+  qvault unlock [-key lock.key] [-out qvault-unlocked] <file.qvlock|folder>
+  qvault share  [-key lock.key] -to their.pub <file.qvlock>
 `
 
 func main() {
@@ -44,6 +50,14 @@ func main() {
 		err = verifyChain(os.Args[2:])
 	case "publish":
 		err = publish(os.Args[2:])
+	case "lock-keygen":
+		err = lockKeygen(os.Args[2:])
+	case "lock":
+		err = lockCmd(os.Args[2:])
+	case "unlock":
+		err = unlockCmd(os.Args[2:])
+	case "share":
+		err = shareCmd(os.Args[2:])
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)

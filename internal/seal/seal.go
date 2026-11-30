@@ -147,7 +147,7 @@ func SealDigests(ctx context.Context, k *PrivateKey, groups [][][]byte, now time
 // SealDir seals every regular file under dir (skipping outDir) and writes
 // proofs to outDir/<relative path>.<batch id>.ers.
 func SealDir(ctx context.Context, k *PrivateKey, dir, outDir string, opts Options) ([]Sealed, error) {
-	files, err := listFiles(dir, outDir)
+	files, err := ListFiles(dir, outDir)
 	if err != nil {
 		return nil, err
 	}
@@ -350,10 +350,10 @@ func verifySeal(pub *PublicKey, s *Seal) error {
 	return nil
 }
 
-// listFiles returns regular files under dir (sorted, slash-separated),
+// ListFiles returns regular files under dir (sorted, slash-separated),
 // skipping outDir. os.SameFile keeps the check correct on case-insensitive
 // file systems.
-func listFiles(dir, outDir string) ([]string, error) {
+func ListFiles(dir, outDir string) ([]string, error) {
 	outInfo, err := os.Stat(outDir)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("check %s: %w", outDir, err)

@@ -4,6 +4,12 @@ import (
 	"context"
 	"crypto/sha512"
 	"crypto/x509"
+	"encoding/pem"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -84,4 +90,95 @@ func TestStampUnreachableTSA(t *testing.T) {
 func sha384(s string) []byte {
 	h := sha512.Sum384([]byte(s))
 	return h[:]
+}
+
+func TestLoadAndParseRoots(t *testing.T) {
+	srv := tsatest.New(t)
+	block, _ := pem.Decode(srv.RootPEM)
+
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "root.pem"), srv.RootPEM, 0o644)
+	os.WriteFile(filepath.Join(dir, "root.der"), block.Bytes, 0o644)
+	os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("ignored"), 0o644)
+	empty := t.TempDir()
+	bad := t.TempDir()
+	os.WriteFile(filepath.Join(bad, "x.pem"), []byte("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"), 0o644)
+
+	tests := []struct {
+		name    string
+		dir     string
+		wantErr bool
+	}{
+		{"pem and der files", dir, false},
+		{"system store", "", false},
+		{"no certificates", empty, true},
+		{"missing folder", filepath.Join(dir, "nope"), true},
+		{"broken certificate", bad, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := tsa.LoadRoots(tc.dir); (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+
+	for name, in := range map[string][]byte{"pem": srv.RootPEM, "der": block.Bytes} {
+		if _, err := tsa.ParseRoots(in); err != nil {
+			t.Fatalf("ParseRoots(%s): %v", name, err)
+		}
+	}
+	for name, in := range map[string][]byte{"garbage": []byte("nope"), "empty pem": []byte("-----BEGIN NOTHING-----\n-----END NOTHING-----\n")} {
+		if _, err := tsa.ParseRoots(in); err == nil {
+			t.Fatalf("ParseRoots(%s) accepted bad input", name)
+		}
+	}
+}
+
+func TestStampBadServers(t *testing.T) {
+	good := tsatest.New(t)
+	tests := []struct {
+		name    string
+		handler http.HandlerFunc
+	}{
+		{"server error", func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "down", 500) }},
+		{"garbage reply", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("not a timestamp")) }},
+		{"redirect elsewhere", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, good.URL, http.StatusTemporaryRedirect)
+		}},
+		{"replayed reply (wrong nonce)", replayHandler(t, good)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(tc.handler)
+			defer srv.Close()
+			if _, err := (tsa.Client{URL: srv.URL, Roots: good.Roots}).Stamp(context.Background(), sha384("x")); err == nil {
+				t.Fatal("expected error")
+			}
+		})
+	}
+	if _, err := (tsa.Client{URL: good.URL, Roots: good.Roots}).Stamp(context.Background(), []byte("short")); err == nil {
+		t.Fatal("non-SHA-384 digest accepted")
+	}
+}
+
+// replayHandler answers every request with one reply captured earlier, as an
+// attacker replaying an old timestamp would.
+func replayHandler(t *testing.T, good *tsatest.Server) http.HandlerFunc {
+	var old []byte
+	capture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp, err := http.Post(good.URL, "application/timestamp-query", r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer resp.Body.Close()
+		old, _ = io.ReadAll(resp.Body)
+		w.Write(old)
+	}))
+	defer capture.Close()
+	if _, err := (tsa.Client{URL: capture.URL, Roots: good.Roots}).Stamp(context.Background(), sha384("x")); err != nil {
+		t.Fatal(err)
+	}
+	return func(w http.ResponseWriter, _ *http.Request) { w.Write(old) }
 }

@@ -17,3 +17,7 @@ __pycache__/
 
 # browser verifier build output
 /dist/
+
+# Lock output
+qvault-locked/
+qvault-unlocked/

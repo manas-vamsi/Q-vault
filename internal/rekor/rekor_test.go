@@ -5,6 +5,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/manas-vamsi/Q-vault/internal/rekor"
@@ -57,5 +60,37 @@ func TestPublishAndVerify(t *testing.T) {
 func TestPinnedKeyParses(t *testing.T) {
 	if rekor.PublicKey() == nil {
 		t.Fatal("no pinned key")
+	}
+}
+
+func TestPublishBadServers(t *testing.T) {
+	good := rekortest.New(t)
+	tests := map[string]http.HandlerFunc{
+		"server error":  func(w http.ResponseWriter, _ *http.Request) { http.Error(w, strings.Repeat("x", 5000), 500) },
+		"garbage reply": func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(201); w.Write([]byte("{")) },
+		"two entries":   func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(201); w.Write([]byte(`{"a":{},"b":{}}`)) },
+		"unverifiable": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(201)
+			w.Write([]byte(`{"a":{"body":"e30="}}`))
+		},
+		"redirect to other": func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, good.URL, http.StatusTemporaryRedirect)
+		},
+	}
+	for name, h := range tests {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(h)
+			defer srv.Close()
+			_, err := rekor.Client{URL: srv.URL, Key: good.Key}.Publish(context.Background(), []byte("head"))
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if len(err.Error()) > 1000 {
+				t.Fatalf("error message not truncated (%d bytes)", len(err.Error()))
+			}
+		})
+	}
+	if _, err := rekor.ParsePublicKey([]byte("not pem")); err == nil {
+		t.Fatal("bad PEM accepted")
 	}
 }

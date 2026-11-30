@@ -130,3 +130,36 @@ func TestChainRobustness(t *testing.T) {
 		}
 	})
 }
+
+func TestChainAndAnchorErrors(t *testing.T) {
+	k, _ := GenerateKey()
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "none.chain")
+	empty := filepath.Join(dir, "empty.chain")
+	os.WriteFile(empty, nil, 0o644)
+	garbage := filepath.Join(dir, "garbage.chain")
+	os.WriteFile(garbage, []byte("not json\n"), 0o644)
+
+	for name, chain := range map[string]string{"missing": missing, "empty": empty, "garbage": garbage} {
+		t.Run("VerifyChain "+name, func(t *testing.T) {
+			if _, err := VerifyChain(k.Public(), chain, nil); err == nil {
+				t.Fatal("expected error")
+			}
+		})
+	}
+	if _, err := PublishHead(context.Background(), empty, filepath.Join(dir, "a.anchors"), "x", nil); err == nil {
+		t.Fatal("published the head of an empty chain")
+	}
+	if err := ChainHas(empty, &Seal{Seq: 3}); err == nil {
+		t.Fatal("seal reported in an empty chain")
+	}
+	emptyAnchors := filepath.Join(dir, "empty.anchors")
+	os.WriteFile(emptyAnchors, nil, 0o644)
+	for name, anchors := range map[string]string{"missing": filepath.Join(dir, "none.anchors"), "empty": emptyAnchors, "garbage": garbage} {
+		t.Run("VerifyAnchors "+name, func(t *testing.T) {
+			if _, err := VerifyAnchors(empty, anchors, nil); err == nil {
+				t.Fatal("expected error")
+			}
+		})
+	}
+}
