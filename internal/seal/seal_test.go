@@ -1,16 +1,20 @@
 package seal
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/json"
-	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/manas-vamsi/Q-vault/internal/ers"
+	"github.com/manas-vamsi/Q-vault/internal/merkle"
 	"github.com/manas-vamsi/Q-vault/internal/pdfcheck"
 	"github.com/manas-vamsi/Q-vault/internal/tsa"
 	"github.com/manas-vamsi/Q-vault/internal/tsa/tsatest"
@@ -19,13 +23,15 @@ import (
 // testRoots trusts the fake TSA started in setup.
 var testRoots *x509.CertPool
 
-// verifyT verifies against the fake TSA and requires a timestamp.
 func verifyT(pub *PublicKey, file, proof string) (*Proof, error) {
-	p, info, err := VerifyFile(pub, file, proof, testRoots)
-	if err == nil && info == nil {
-		return nil, errors.New("seal has no trusted timestamp")
-	}
+	p, _, err := VerifyFile(pub, file, proof, testRoots)
 	return p, err
+}
+
+// newTSA starts a fake TSA and returns a client for it plus its roots.
+func newTSA(t *testing.T) (tsa.Client, *x509.CertPool) {
+	srv := tsatest.New(t)
+	return tsa.Client{URL: srv.URL, Roots: srv.Roots}, srv.Roots
 }
 
 // fakeChecker reports every PDF as having one intact but untrusted signature.
@@ -65,13 +71,13 @@ func setup(t *testing.T) (pub *PublicKey, docs, proofs, keyDir string) {
 			t.Fatal(err)
 		}
 	}
-	srv := tsatest.New(t)
-	testRoots = srv.Roots
+	client, roots := newTSA(t)
+	testRoots = roots
 	sk, err := LoadPrivateKey(filepath.Join(keyDir, PrivKeyFile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := SealDir(context.Background(), sk, docs, proofs, Options{PDF: fakeChecker{}, TSA: tsa.Client{URL: srv.URL, Roots: srv.Roots}})
+	res, err := SealDir(context.Background(), sk, docs, proofs, Options{PDF: fakeChecker{}, TSA: client})
 	if err != nil || len(res) != 3 || res[0].Validation == nil {
 		t.Fatalf("SealDir = %+v, %v; want 3 checked files", res, err)
 	}
@@ -90,14 +96,64 @@ func proofFor(t *testing.T, proofs, rel string) string {
 	return m[0]
 }
 
+// tamper decodes a proof, lets edit change it, and writes the result to a
+// new file, so tests can simulate an attacker editing an evidence record.
+func tamper(t *testing.T, proof string, edit func(rec *ers.Record, pl *payload)) string {
+	t.Helper()
+	der, _ := os.ReadFile(proof)
+	rec, err := ers.Unmarshal(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pl payload
+	if err := json.Unmarshal(rec.Seal, &pl); err != nil {
+		t.Fatal(err)
+	}
+	edit(&rec, &pl)
+	rec.Seal, _ = json.Marshal(pl)
+	out, err := ers.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(t.TempDir(), "bad"+ProofExt)
+	os.WriteFile(bad, out, 0o644)
+	return bad
+}
+
+func editMeta(pl *payload, f func(m *Meta)) {
+	var m Meta
+	json.Unmarshal(pl.Meta, &m)
+	f(&m)
+	pl.Meta, _ = json.Marshal(m)
+}
+
 func TestSealAndVerify(t *testing.T) {
 	pub, docs, proofs, keyDir := setup(t)
+	nda := filepath.Join(docs, "hr", "nda.pdf")
 
 	for _, rel := range []string{"deed.pdf", "hr/offer.pdf", "hr/nda.pdf"} {
-		if _, err := verifyT(pub, filepath.Join(docs, filepath.FromSlash(rel)), proofFor(t, proofs, rel)); err != nil {
-			t.Errorf("%s: %v", rel, err)
+		p, err := verifyT(pub, filepath.Join(docs, filepath.FromSlash(rel)), proofFor(t, proofs, rel))
+		if err != nil {
+			t.Fatalf("%s: %v", rel, err)
+		}
+		if p.File != rel || p.Validation == nil {
+			t.Fatalf("%s: sealed metadata not returned: %+v", rel, p.Meta)
 		}
 	}
+
+	t.Run("standard RFC 4998 part verifies on its own", func(t *testing.T) {
+		// What any RFC 4998 verifier does: document -> root -> timestamp.
+		der, _ := os.ReadFile(proofFor(t, proofs, "hr/nda.pdf"))
+		rec, _ := ers.Unmarshal(der)
+		doc, _ := os.ReadFile(nda)
+		root, err := merkle.Root(merkle.Sum(doc), rec.ReducedHashtree)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tsa.Verify(rec.TimeStamp, root, testRoots); err != nil {
+			t.Fatal(err)
+		}
+	})
 
 	t.Run("changed file fails", func(t *testing.T) {
 		f := filepath.Join(docs, "deed.pdf")
@@ -108,68 +164,48 @@ func TestSealAndVerify(t *testing.T) {
 	})
 
 	t.Run("wrong file for proof fails", func(t *testing.T) {
-		_, err := verifyT(pub, filepath.Join(docs, "hr", "nda.pdf"), proofFor(t, proofs, "hr/offer.pdf"))
-		if err == nil {
+		if _, err := verifyT(pub, nda, proofFor(t, proofs, "hr/offer.pdf")); err == nil {
 			t.Fatal("nda verified against offer proof")
 		}
 	})
 
-	t.Run("tampered seal fails", func(t *testing.T) {
-		pf := proofFor(t, proofs, "hr/nda.pdf")
-		var p Proof
-		b, _ := os.ReadFile(pf)
-		json.Unmarshal(b, &p)
-		p.Seal.SealedAt = "2001-01-01T00:00:00Z" // backdate attempt
-		bad := filepath.Join(t.TempDir(), "bad"+ProofExt)
-		b, _ = json.Marshal(p)
-		os.WriteFile(bad, b, 0o644)
-		_, err := verifyT(pub, filepath.Join(docs, "hr", "nda.pdf"), bad)
-		if err == nil || !strings.Contains(err.Error(), "signature invalid") {
-			t.Fatalf("backdated seal: got %v", err)
-		}
-	})
-
-	t.Run("edited PDF check fails", func(t *testing.T) {
-		pf := proofFor(t, proofs, "hr/nda.pdf")
-		var p Proof
-		b, _ := os.ReadFile(pf)
-		json.Unmarshal(b, &p)
-		p.Validation.Signatures[0].Trusted = true // pretend the signer was trusted
-		bad := filepath.Join(t.TempDir(), "bad"+ProofExt)
-		b, _ = json.Marshal(p)
-		os.WriteFile(bad, b, 0o644)
-		if _, err := verifyT(pub, filepath.Join(docs, "hr", "nda.pdf"), bad); err == nil {
-			t.Fatal("edited PDF check still verified")
-		}
-	})
-
-	t.Run("swapped or removed timestamp fails", func(t *testing.T) {
-		pf := proofFor(t, proofs, "hr/nda.pdf")
-		for name, token := range map[string][]byte{"removed": nil, "other": []byte("not the sealed token")} {
-			var p Proof
-			b, _ := os.ReadFile(pf)
-			json.Unmarshal(b, &p)
-			p.Seal.TSAToken = token
-			bad := filepath.Join(t.TempDir(), "bad"+ProofExt)
-			b, _ = json.Marshal(p)
-			os.WriteFile(bad, b, 0o644)
-			if _, _, err := VerifyFile(pub, filepath.Join(docs, "hr", "nda.pdf"), bad, testRoots); err == nil {
-				t.Fatalf("%s timestamp still verified", name)
+	tests := []struct {
+		name string
+		edit func(rec *ers.Record, pl *payload)
+	}{
+		{"backdated seal", func(_ *ers.Record, pl *payload) { pl.Seal.SealedAt = "2001-01-01T00:00:00Z" }},
+		{"edited PDF check", func(_ *ers.Record, pl *payload) {
+			editMeta(pl, func(m *Meta) { m.Validation.Signatures[0].Trusted = true })
+		}},
+		{"renamed document", func(_ *ers.Record, pl *payload) {
+			editMeta(pl, func(m *Meta) { m.File = "hr/someone-elses-deed.pdf" })
+		}},
+		{"swapped timestamp", func(rec *ers.Record, _ *payload) {
+			other, _ := newTSA(t)
+			rec.TimeStamp, _ = other.Stamp(context.Background(), merkle.Sum([]byte("other")))
+		}},
+		{"extra hash in first list", func(rec *ers.Record, _ *payload) {
+			rec.ReducedHashtree[0] = append(rec.ReducedHashtree[0], merkle.Sum([]byte("x")))
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name+" fails", func(t *testing.T) {
+			bad := tamper(t, proofFor(t, proofs, "hr/nda.pdf"), tc.edit)
+			if _, err := verifyT(pub, nda, bad); err == nil {
+				t.Fatal("tampered proof verified")
 			}
-		}
-	})
+		})
+	}
 
 	t.Run("untrusted timestamp authority fails", func(t *testing.T) {
-		_, _, err := VerifyFile(pub, filepath.Join(docs, "hr", "nda.pdf"), proofFor(t, proofs, "hr/nda.pdf"), x509.NewCertPool())
-		if err == nil {
+		if _, _, err := VerifyFile(pub, nda, proofFor(t, proofs, "hr/nda.pdf"), x509.NewCertPool()); err == nil {
 			t.Fatal("verified with a TSA nobody trusts")
 		}
 	})
 
 	t.Run("other key fails", func(t *testing.T) {
 		other, _ := GenerateKey()
-		_, err := verifyT(other.Public(), filepath.Join(docs, "hr", "nda.pdf"), proofFor(t, proofs, "hr/nda.pdf"))
-		if err == nil {
+		if _, err := verifyT(other.Public(), nda, proofFor(t, proofs, "hr/nda.pdf")); err == nil {
 			t.Fatal("verified with someone else's key")
 		}
 	})
@@ -184,33 +220,59 @@ func TestSealAndVerify(t *testing.T) {
 
 func TestSealDirEdgeCases(t *testing.T) {
 	k, _ := GenerateKey()
+	client, _ := newTSA(t)
+	opts := Options{TSA: client}
 	docs := t.TempDir()
-	os.WriteFile(filepath.Join(docs, "notes.qvproof"), []byte("user file, not a proof"), 0o644)
+	os.WriteFile(filepath.Join(docs, "notes"+ProofExt), []byte("user file, not a proof"), 0o644)
 	out := filepath.Join(t.TempDir(), "proofs")
 
-	if res, err := SealDir(context.Background(), k, docs, out, Options{}); err != nil || len(res) != 1 {
-		t.Fatalf("user .qvproof file not sealed: %v err=%v", res, err)
+	if res, err := SealDir(context.Background(), k, docs, out, opts); err != nil || len(res) != 1 {
+		t.Fatalf("user %s file not sealed: %v err=%v", ProofExt, res, err)
 	}
-	if _, err := SealDir(context.Background(), k, docs, docs, Options{}); err == nil {
+	if _, err := SealDir(context.Background(), k, docs, docs, opts); err == nil {
 		t.Fatal("sealing into the same folder should fail")
 	}
+	if _, err := SealDir(context.Background(), k, docs, out, Options{}); err == nil || !strings.Contains(err.Error(), "timestamp authority is required") {
+		t.Fatalf("sealing without a TSA: got %v", err)
+	}
 	time.Sleep(1100 * time.Millisecond) // new second -> new batch id
-	if _, err := SealDir(context.Background(), k, docs, out, Options{}); err != nil {
+	if _, err := SealDir(context.Background(), k, docs, out, opts); err != nil {
 		t.Fatalf("re-sealing unchanged folder failed: %v", err)
 	}
 }
 
-func TestRenamedProofFails(t *testing.T) {
-	pub, docs, proofs, _ := setup(t)
-	pf := proofFor(t, proofs, "hr/nda.pdf")
-	var p Proof
-	b, _ := os.ReadFile(pf)
-	json.Unmarshal(b, &p)
-	p.File = "hr/someone-elses-deed.pdf" // claim the proof is for another document
-	bad := filepath.Join(t.TempDir(), "bad"+ProofExt)
-	b, _ = json.Marshal(p)
-	os.WriteFile(bad, b, 0o644)
-	if _, err := verifyT(pub, filepath.Join(docs, "hr", "nda.pdf"), bad); err == nil {
-		t.Fatal("proof with edited file name verified")
+func TestProofIsDER(t *testing.T) {
+	_, _, proofs, _ := setup(t)
+	der, _ := os.ReadFile(proofFor(t, proofs, "deed.pdf"))
+	if len(der) == 0 || der[0] != 0x30 || bytes.HasPrefix(der, []byte("{")) {
+		t.Fatal("proof is not a DER SEQUENCE")
+	}
+}
+
+// TestIndependentRFC4998Check reads our proofs with asn1crypto (Python),
+// which shares no code with Q-Vault, and redoes the RFC 4998 checks.
+func TestIndependentRFC4998Check(t *testing.T) {
+	py := filepath.Join("..", "..", ".venv", "Scripts", "python.exe")
+	if runtime.GOOS != "windows" {
+		py = filepath.Join("..", "..", ".venv", "bin", "python")
+	}
+	if v := os.Getenv("QVAULT_PYTHON"); v != "" {
+		py = v
+	}
+	if exec.Command(py, "-c", "import asn1crypto").Run() != nil {
+		t.Skip("no Python with asn1crypto")
+	}
+	_, docs, proofs, _ := setup(t)
+	for _, rel := range []string{"deed.pdf", "hr/offer.pdf", "hr/nda.pdf"} {
+		out, err := exec.Command(py, filepath.Join("testdata", "check_ers.py"),
+			proofFor(t, proofs, rel), filepath.Join(docs, filepath.FromSlash(rel))).CombinedOutput()
+		if err != nil || !strings.HasPrefix(string(out), "OK 2.25.112949393375094175248656587334124752697") {
+			t.Fatalf("%s: %v\n%s", rel, err, out)
+		}
+	}
+	out, err := exec.Command(py, filepath.Join("testdata", "check_ers.py"),
+		proofFor(t, proofs, "deed.pdf"), filepath.Join(docs, "hr", "nda.pdf")).CombinedOutput()
+	if err == nil {
+		t.Fatalf("independent checker accepted the wrong document: %s", out)
 	}
 }

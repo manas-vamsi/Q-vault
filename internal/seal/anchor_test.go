@@ -13,6 +13,7 @@ import (
 )
 
 func TestAnchorsDetectRewrittenHistory(t *testing.T) {
+	client, roots := newTSA(t)
 	k, _ := GenerateKey()
 	docs := t.TempDir()
 	os.WriteFile(filepath.Join(docs, "a.txt"), []byte("a"), 0o644)
@@ -23,7 +24,7 @@ func TestAnchorsDetectRewrittenHistory(t *testing.T) {
 
 	seal := func() {
 		t.Helper()
-		if _, err := SealDir(context.Background(), k, docs, t.TempDir(), Options{ChainFile: chain}); err != nil {
+		if _, err := SealDir(context.Background(), k, docs, t.TempDir(), Options{TSA: client, ChainFile: chain}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -62,11 +63,11 @@ func TestAnchorsDetectRewrittenHistory(t *testing.T) {
 		fake := filepath.Join(t.TempDir(), "fake.chain")
 		os.WriteFile(filepath.Join(docs, "a.txt"), []byte("backdated document"), 0o644)
 		for i := 0; i < 3; i++ {
-			if _, err := SealDir(context.Background(), k, docs, t.TempDir(), Options{ChainFile: fake}); err != nil {
+			if _, err := SealDir(context.Background(), k, docs, t.TempDir(), Options{TSA: client, ChainFile: fake}); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if _, err := VerifyChain(k.Public(), fake, nil); err != nil {
+		if _, err := VerifyChain(k.Public(), fake, roots); err != nil {
 			t.Fatalf("fake chain should look valid on its own: %v", err)
 		}
 		_, err := VerifyAnchors(fake, anchors, log.Key)

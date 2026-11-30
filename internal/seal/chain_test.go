@@ -80,12 +80,13 @@ func TestChainLockBlocksSecondSealer(t *testing.T) {
 }
 
 func TestChainRobustness(t *testing.T) {
+	client, roots := newTSA(t)
 	k, _ := GenerateKey()
 	docs := t.TempDir()
 	os.WriteFile(filepath.Join(docs, "a.txt"), []byte("a"), 0o644)
 	chain := filepath.Join(t.TempDir(), "qvault.chain")
 	sealOnce := func() error {
-		_, err := SealDir(context.Background(), k, docs, filepath.Join(t.TempDir(), "p"), Options{ChainFile: chain})
+		_, err := SealDir(context.Background(), k, docs, filepath.Join(t.TempDir(), "p"), Options{TSA: client, ChainFile: chain})
 		return err
 	}
 	if err := sealOnce(); err != nil {
@@ -103,7 +104,7 @@ func TestChainRobustness(t *testing.T) {
 
 	t.Run("blank lines are ignored", func(t *testing.T) {
 		os.WriteFile(chain, append(append([]byte{}, good...), '\n'), 0o644)
-		if _, err := VerifyChain(k.Public(), chain, nil); err != nil {
+		if _, err := VerifyChain(k.Public(), chain, roots); err != nil {
 			t.Fatal(err)
 		}
 		os.WriteFile(chain, good, 0o644)
@@ -111,7 +112,7 @@ func TestChainRobustness(t *testing.T) {
 
 	t.Run("head from another key is not extended", func(t *testing.T) {
 		other, _ := GenerateKey()
-		_, err := SealDir(context.Background(), other, docs, filepath.Join(t.TempDir(), "p"), Options{ChainFile: chain})
+		_, err := SealDir(context.Background(), other, docs, filepath.Join(t.TempDir(), "p"), Options{TSA: client, ChainFile: chain})
 		if err == nil || !strings.Contains(err.Error(), "not a valid seal from this key") {
 			t.Fatalf("got %v", err)
 		}

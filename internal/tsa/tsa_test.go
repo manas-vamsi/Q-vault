@@ -2,6 +2,7 @@ package tsa_test
 
 import (
 	"context"
+	"crypto/sha512"
 	"crypto/x509"
 	"testing"
 	"time"
@@ -12,7 +13,7 @@ import (
 
 func TestStampAndVerify(t *testing.T) {
 	srv := tsatest.New(t)
-	data := []byte("merkle root bytes")
+	data := sha384("merkle root")
 	token, err := tsa.Client{URL: srv.URL, Roots: srv.Roots}.Stamp(context.Background(), data)
 	if err != nil {
 		t.Fatal(err)
@@ -31,7 +32,7 @@ func TestStampAndVerify(t *testing.T) {
 		data  []byte
 		roots *x509.CertPool
 	}{
-		{"different data", []byte("other root"), srv.Roots},
+		{"different data", sha384("other root"), srv.Roots},
 		{"untrusted TSA", data, x509.NewCertPool()},
 		{"other TSA's roots", data, tsatest.New(t).Roots},
 		{"no roots at all", data, nil},
@@ -55,7 +56,7 @@ func TestStampAndVerify(t *testing.T) {
 
 func TestTSAWithoutTimeStampingUsageRejected(t *testing.T) {
 	srv := tsatest.NewWithoutEKU(t)
-	_, err := tsa.Client{URL: srv.URL, Roots: srv.Roots}.Stamp(context.Background(), []byte("x"))
+	_, err := tsa.Client{URL: srv.URL, Roots: srv.Roots}.Stamp(context.Background(), sha384("x"))
 	if err == nil {
 		t.Fatal("token from a certificate without time-stamping usage was accepted")
 	}
@@ -63,11 +64,11 @@ func TestTSAWithoutTimeStampingUsageRejected(t *testing.T) {
 
 func TestStampRejectsUntrustedOrSkewedTSA(t *testing.T) {
 	srv := tsatest.New(t)
-	if _, err := (tsa.Client{URL: srv.URL, Roots: x509.NewCertPool()}).Stamp(context.Background(), []byte("x")); err == nil {
+	if _, err := (tsa.Client{URL: srv.URL, Roots: x509.NewCertPool()}).Stamp(context.Background(), sha384("x")); err == nil {
 		t.Fatal("untrusted TSA accepted at seal time")
 	}
 	future := func() time.Time { return time.Now().Add(time.Hour) }
-	if _, err := (tsa.Client{URL: srv.URL, Roots: srv.Roots, Now: future}).Stamp(context.Background(), []byte("x")); err == nil {
+	if _, err := (tsa.Client{URL: srv.URL, Roots: srv.Roots, Now: future}).Stamp(context.Background(), sha384("x")); err == nil {
 		t.Fatal("TSA time far from local clock accepted")
 	}
 }
@@ -75,7 +76,12 @@ func TestStampRejectsUntrustedOrSkewedTSA(t *testing.T) {
 func TestStampUnreachableTSA(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if _, err := (tsa.Client{URL: "http://127.0.0.1:1"}).Stamp(ctx, []byte("x")); err == nil {
+	if _, err := (tsa.Client{URL: "http://127.0.0.1:1"}).Stamp(ctx, sha384("x")); err == nil {
 		t.Fatal("expected error")
 	}
+}
+
+func sha384(s string) []byte {
+	h := sha512.Sum384([]byte(s))
+	return h[:]
 }

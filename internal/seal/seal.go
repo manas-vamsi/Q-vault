@@ -1,5 +1,6 @@
-// Package seal fingerprints files, batches them into a Merkle tree, signs the
-// root with ML-DSA-87 + SLH-DSA, and writes one self-contained proof per file.
+// Package seal fingerprints files, batches them into an RFC 4998 hash tree,
+// timestamps the root (RFC 3161), signs it with ML-DSA-87 + SLH-DSA, and
+// writes one RFC 4998 Evidence Record (.ers) per file.
 package seal
 
 import (
@@ -9,7 +10,6 @@ import (
 	"crypto/rand"
 	"crypto/sha512"
 	"crypto/x509"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/cloudflare/circl/sign/slhdsa"
+	"github.com/manas-vamsi/Q-vault/internal/ers"
 	"github.com/manas-vamsi/Q-vault/internal/merkle"
 	"github.com/manas-vamsi/Q-vault/internal/pdfcheck"
 	"github.com/manas-vamsi/Q-vault/internal/tsa"
@@ -31,17 +32,16 @@ import (
 
 const (
 	// Context is bound into both signatures so they can't be reused elsewhere.
-	Context     = "qvault-seal/v3"
-	proofFormat = "qvault-proof/v4"
-	leafDomain  = "qvault-leaf/v3\n"
-	ProofExt    = ".qvproof"
+	Context = "qvault-seal/v4"
+	// ProofExt is the extension of proof files: DER RFC 4998 Evidence Records.
+	ProofExt      = ".ers"
+	payloadFormat = "qvault-ers/v1"
 )
 
-// Seal is the signed statement over one batch. SealedAt is the sealer's own
-// clock; TSAToken (optional) is an RFC 3161 timestamp over SHA-384(Root) from
-// an outside Time-Stamp Authority, and its hash is covered by both signatures.
-// Seq and Prev chain each batch to the one before it (Prev = previous Hash),
-// so a past seal can't be removed or rewritten without breaking the chain.
+// Seal is the signed statement over one batch. Root is the RFC 4998 hash
+// tree root; TSAToken is an RFC 3161 timestamp whose imprint is Root, from an
+// outside Time-Stamp Authority. SealedAt is the sealer's own clock. Seq and
+// Prev chain each batch to the one before it (Prev = previous Hash).
 type Seal struct {
 	Seq       uint64 `json:"seq"`
 	Prev      []byte `json:"prev,omitempty"`
@@ -54,31 +54,40 @@ type Seal struct {
 	SLHDSASig []byte `json:"slhdsa_sig"`
 }
 
-// Stamper gets an RFC 3161 timestamp token over SHA-384(data).
+// Stamper gets an RFC 3161 timestamp token whose imprint is digest.
 type Stamper interface {
-	Stamp(ctx context.Context, data []byte) ([]byte, error)
+	Stamp(ctx context.Context, digest []byte) ([]byte, error)
 }
 
-// Options controls optional steps of SealDir. Nil fields are skipped.
+// Options controls SealDir.
 type Options struct {
-	PDF PDFChecker // check existing PDF signatures first
-	TSA Stamper    // add a trusted timestamp
+	PDF PDFChecker // check existing PDF signatures first (nil skips)
+	TSA Stamper    // required: RFC 4998 proofs need a trusted timestamp
 	// ChainFile is the append-only log that links each batch to the previous
 	// one. Empty means an unchained seal (Seq 0, no Prev).
 	ChainFile string
 }
 
-// Proof lets anyone check one file against a seal, offline. Validation (the
-// PDF signature check done at sealing time) is bound into the Merkle leaf, so
-// it can't be edited afterwards.
-// ponytail: JSON for the MVP; RFC 4998 (ASN.1) encoding is a later step.
-type Proof struct {
-	Format     string           `json:"format"`
+// Meta is sealed next to each document as a second data object of its
+// RFC 4998 group: the file's name and the PDF check made at sealing time.
+type Meta struct {
 	File       string           `json:"file"`
-	SHA384     []byte           `json:"sha384"`
 	Validation *pdfcheck.Result `json:"validation,omitempty"`
-	Path       []merkle.Step    `json:"path"`
-	Seal       Seal             `json:"seal"`
+}
+
+// Proof is the content of a verified evidence record.
+type Proof struct {
+	Meta
+	Seal Seal
+}
+
+// payload is stored in the evidence record's Q-Vault attribute. Meta is kept
+// as raw JSON so its hash is computed over exactly the stored bytes. The
+// seal's TSA token is not repeated: it is the record's timeStamp field.
+type payload struct {
+	Format string          `json:"format"`
+	Meta   json.RawMessage `json:"meta"`
+	Seal   Seal            `json:"seal"`
 }
 
 // PDFChecker validates existing PDF signatures before sealing.
@@ -111,34 +120,19 @@ func (s *Seal) Hash() []byte {
 	return h[:]
 }
 
-// leafDigest binds a file's name, hash and validation evidence into one leaf.
-// The name is length-prefixed so it can't run into the next field.
-func leafDigest(name string, fileSHA []byte, v *pdfcheck.Result) ([]byte, error) {
-	vb, err := json.Marshal(v)
-	if err != nil {
-		return nil, fmt.Errorf("encode validation: %w", err)
+// SealDigests builds the RFC 4998 tree over data object groups, timestamps
+// its root, and signs the result as chain entry seq (after prev).
+func SealDigests(ctx context.Context, k *PrivateKey, groups [][][]byte, now time.Time, stamper Stamper, seq uint64, prev []byte) (Seal, [][][][]byte, error) {
+	if stamper == nil {
+		return Seal{}, nil, errors.New("a trusted timestamp authority is required")
 	}
-	h := sha512.New384()
-	h.Write([]byte(leafDomain))
-	h.Write(binary.BigEndian.AppendUint32(nil, uint32(len(name))))
-	h.Write([]byte(name))
-	h.Write(fileSHA)
-	h.Write(vb)
-	return h.Sum(nil), nil
-}
-
-// SealDigests builds the tree over leaf digests, timestamps the root if
-// stamper is set, and signs the result as chain entry seq (after prev).
-func SealDigests(ctx context.Context, k *PrivateKey, digests [][]byte, now time.Time, stamper Stamper, seq uint64, prev []byte) (Seal, [][]merkle.Step, error) {
-	root, paths, err := merkle.Build(digests)
+	root, rhts, err := merkle.Build(groups)
 	if err != nil {
 		return Seal{}, nil, err
 	}
-	s := Seal{Seq: seq, Prev: prev, Root: root, Leaves: len(digests), SealedAt: now.UTC().Format(time.RFC3339), SLHParam: k.slh.ID.String()}
-	if stamper != nil {
-		if s.TSAToken, err = stamper.Stamp(ctx, root); err != nil {
-			return Seal{}, nil, fmt.Errorf("trusted timestamp: %w", err)
-		}
+	s := Seal{Seq: seq, Prev: prev, Root: root, Leaves: len(groups), SealedAt: now.UTC().Format(time.RFC3339), SLHParam: k.slh.ID.String()}
+	if s.TSAToken, err = stamper.Stamp(ctx, root); err != nil {
+		return Seal{}, nil, fmt.Errorf("trusted timestamp: %w", err)
 	}
 	msg := s.statement()
 	if s.MLDSA87, err = k.mldsa.Sign(rand.Reader, msg, &mldsa.Options{Context: Context}); err != nil {
@@ -147,11 +141,11 @@ func SealDigests(ctx context.Context, k *PrivateKey, digests [][]byte, now time.
 	if s.SLHDSASig, err = slhdsa.SignRandomized(&k.slh, rand.Reader, slhdsa.NewMessage(msg), []byte(Context)); err != nil {
 		return Seal{}, nil, fmt.Errorf("SLH-DSA sign: %w", err)
 	}
-	return s, paths, nil
+	return s, rhts, nil
 }
 
 // SealDir seals every regular file under dir (skipping outDir) and writes
-// proofs to outDir/<relative path>.<batch id>.qvproof.
+// proofs to outDir/<relative path>.<batch id>.ers.
 func SealDir(ctx context.Context, k *PrivateKey, dir, outDir string, opts Options) ([]Sealed, error) {
 	files, err := listFiles(dir, outDir)
 	if err != nil {
@@ -165,22 +159,24 @@ func SealDir(ctx context.Context, k *PrivateKey, dir, outDir string, opts Option
 		return nil, err
 	}
 	// ponytail: a file edited between the PDF check and hashing is not detected; lock or copy files if that matters.
-	fileSHA := make([][]byte, len(files))
-	leaves := make([][]byte, len(files))
+	metas := make([][]byte, len(files))
+	groups := make([][][]byte, len(files))
 	for i, rel := range files {
-		if fileSHA[i], err = hashFile(filepath.Join(dir, filepath.FromSlash(rel))); err != nil {
-			return nil, err
-		}
-		if leaves[i], err = leafDigest(rel, fileSHA[i], checks[rel]); err != nil {
-			return nil, err
-		}
-	}
-	if opts.ChainFile == "" {
-		s, paths, err := SealDigests(ctx, k, leaves, time.Now(), opts.TSA, 0, nil)
+		d, err := hashFile(filepath.Join(dir, filepath.FromSlash(rel)))
 		if err != nil {
 			return nil, err
 		}
-		return writeProofs(s, paths, files, fileSHA, checks, outDir)
+		if metas[i], err = json.Marshal(Meta{File: rel, Validation: checks[rel]}); err != nil {
+			return nil, fmt.Errorf("encode metadata: %w", err)
+		}
+		groups[i] = [][]byte{d, merkle.Sum(metas[i])}
+	}
+	if opts.ChainFile == "" {
+		s, rhts, err := SealDigests(ctx, k, groups, time.Now(), opts.TSA, 0, nil)
+		if err != nil {
+			return nil, err
+		}
+		return writeProofs(s, rhts, files, metas, checks, outDir)
 	}
 	ch, err := openChain(opts.ChainFile)
 	if err != nil {
@@ -195,7 +191,7 @@ func SealDir(ctx context.Context, k *PrivateKey, dir, outDir string, opts Option
 		}
 	}
 	seq, prev := ch.next()
-	s, paths, err := SealDigests(ctx, k, leaves, time.Now(), opts.TSA, seq, prev)
+	s, rhts, err := SealDigests(ctx, k, groups, time.Now(), opts.TSA, seq, prev)
 	if err != nil {
 		return nil, err
 	}
@@ -204,21 +200,30 @@ func SealDir(ctx context.Context, k *PrivateKey, dir, outDir string, opts Option
 	if err := ch.append(s); err != nil {
 		return nil, err
 	}
-	return writeProofs(s, paths, files, fileSHA, checks, outDir)
+	return writeProofs(s, rhts, files, metas, checks, outDir)
 }
 
-func writeProofs(s Seal, paths [][]merkle.Step, files []string, fileSHA [][]byte, checks map[string]*pdfcheck.Result, outDir string) ([]Sealed, error) {
+func writeProofs(s Seal, rhts [][][][]byte, files []string, metas [][]byte, checks map[string]*pdfcheck.Result, outDir string) ([]Sealed, error) {
 	// Batch id comes from the seal hash, so re-sealing an unchanged folder
 	// later writes new proofs instead of colliding with the old ones.
 	batch := hex.EncodeToString(s.Hash())[:16]
+	attrSeal := s
+	attrSeal.TSAToken = nil
 	sealed := make([]Sealed, len(files))
 	for i, rel := range files {
-		p := Proof{Format: proofFormat, File: rel, SHA384: fileSHA[i], Validation: checks[rel], Path: paths[i], Seal: s}
+		pl, err := json.Marshal(payload{Format: payloadFormat, Meta: metas[i], Seal: attrSeal})
+		if err != nil {
+			return nil, fmt.Errorf("encode seal attribute: %w", err)
+		}
+		der, err := ers.Marshal(ers.Record{ReducedHashtree: rhts[i], TimeStamp: s.TSAToken, Seal: pl})
+		if err != nil {
+			return nil, fmt.Errorf("encode evidence record: %w", err)
+		}
 		out := filepath.Join(outDir, filepath.FromSlash(rel)+"."+batch+ProofExt)
 		if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
 			return nil, fmt.Errorf("create proof dir: %w", err)
 		}
-		if err := writeNew(out, 0o644, p); err != nil {
+		if err := writeNewBytes(out, 0o644, der); err != nil {
 			return nil, err
 		}
 		sealed[i] = Sealed{File: rel, Validation: checks[rel]}
@@ -254,64 +259,75 @@ func checkPDFs(ctx context.Context, pdf PDFChecker, dir string, files []string) 
 	return out, nil
 }
 
-// VerifyFile checks a file against its proof and the sealer's public key.
-// It returns the proof only if the file is unchanged and both signatures hold.
-// If the seal has a trusted timestamp, it must verify against tsaRoots, and
-// its details are returned (nil when the seal has no timestamp).
+// VerifyFile checks a file against its RFC 4998 evidence record: the file is
+// in the record's hash tree, the timestamp covers the root and verifies
+// against tsaRoots, the metadata is the one sealed with the file, and the
+// Q-Vault seal over the root holds under pub (both signatures).
 func VerifyFile(pub *PublicKey, filePath, proofPath string, tsaRoots *x509.CertPool) (*Proof, *tsa.Info, error) {
-	p, err := verifyFile(pub, filePath, proofPath)
+	der, err := os.ReadFile(proofPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read proof: %w", err)
+	}
+	rec, err := ers.Unmarshal(der)
 	if err != nil {
 		return nil, nil, err
 	}
-	info, err := checkTimestamp(&p.Seal, tsaRoots)
+	if rec.Seal == nil {
+		return nil, nil, errors.New("evidence record has no Q-Vault seal (its standard part can be checked with any RFC 4998 tool)")
+	}
+	var pl payload
+	if err := json.Unmarshal(rec.Seal, &pl); err != nil || pl.Format != payloadFormat {
+		return nil, nil, errors.New("Q-Vault seal attribute is unreadable")
+	}
+	d, err := hashFile(filePath)
 	if err != nil {
 		return nil, nil, err
 	}
-	return p, info, nil
+	root, err := merkle.Root(d, rec.ReducedHashtree)
+	if err != nil {
+		return nil, nil, errors.New("file has changed since it was sealed, or the proof is for another file")
+	}
+	if first := rec.ReducedHashtree[0]; len(first) != 2 || !containsHash(first, merkle.Sum(pl.Meta)) {
+		return nil, nil, errors.New("sealed file name or PDF check was altered")
+	}
+	var meta Meta
+	if err := json.Unmarshal(pl.Meta, &meta); err != nil {
+		return nil, nil, fmt.Errorf("sealed metadata unreadable: %w", err)
+	}
+	s := pl.Seal
+	s.TSAToken = rec.TimeStamp
+	if !bytes.Equal(s.Root, root) {
+		return nil, nil, errors.New("proof does not match the sealed root")
+	}
+	if err := verifySeal(pub, &s); err != nil {
+		return nil, nil, err
+	}
+	info, err := checkTimestamp(&s, tsaRoots)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &Proof{Meta: meta, Seal: s}, info, nil
 }
 
-// checkTimestamp verifies a seal's RFC 3161 token, if it has one.
+func containsHash(list [][]byte, h []byte) bool {
+	for _, x := range list {
+		if bytes.Equal(x, h) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkTimestamp verifies a seal's RFC 3161 token, which every seal must have.
 func checkTimestamp(s *Seal, roots *x509.CertPool) (*tsa.Info, error) {
 	if len(s.TSAToken) == 0 {
-		return nil, nil
+		return nil, errors.New("seal has no trusted timestamp")
 	}
 	info, err := tsa.Verify(s.TSAToken, s.Root, roots)
 	if err != nil {
 		return nil, err
 	}
 	return &info, nil
-}
-
-func verifyFile(pub *PublicKey, filePath, proofPath string) (*Proof, error) {
-	b, err := os.ReadFile(proofPath)
-	if err != nil {
-		return nil, fmt.Errorf("read proof: %w", err)
-	}
-	var p Proof
-	if err := json.Unmarshal(b, &p); err != nil {
-		return nil, fmt.Errorf("parse proof: %w", err)
-	}
-	if p.Format != proofFormat {
-		return nil, fmt.Errorf("unknown proof format %q", p.Format)
-	}
-	d, err := hashFile(filePath)
-	if err != nil {
-		return nil, err
-	}
-	if !bytes.Equal(d, p.SHA384) {
-		return nil, errors.New("file has changed since it was sealed")
-	}
-	leaf, err := leafDigest(p.File, d, p.Validation)
-	if err != nil {
-		return nil, err
-	}
-	if !bytes.Equal(merkle.RootFromProof(leaf, p.Path), p.Seal.Root) {
-		return nil, errors.New("proof does not match the sealed root (proof or its PDF check was altered)")
-	}
-	if err := verifySeal(pub, &p.Seal); err != nil {
-		return nil, err
-	}
-	return &p, nil
 }
 
 func verifySeal(pub *PublicKey, s *Seal) error {

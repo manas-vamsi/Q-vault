@@ -11,7 +11,6 @@ import (
 	"context"
 	"crypto"
 	"crypto/rand"
-	"crypto/sha512"
 	"crypto/x509"
 	"encoding/asn1"
 	"encoding/pem"
@@ -62,16 +61,20 @@ type Client struct {
 	Now   func() time.Time
 }
 
-// Stamp asks the TSA to timestamp SHA-384(data) and returns the verified
-// token (DER).
-func (c Client) Stamp(ctx context.Context, data []byte) ([]byte, error) {
+// Stamp asks the TSA to timestamp digest (a SHA-384 value, used as the
+// message imprint as-is, as RFC 4998 requires for hash-tree roots) and
+// returns the verified token (DER).
+func (c Client) Stamp(ctx context.Context, digest []byte) ([]byte, error) {
+	if len(digest) != crypto.SHA384.Size() {
+		return nil, errors.New("timestamp digest must be a SHA-384 value")
+	}
 	nonce, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 64))
 	if err != nil {
 		return nil, fmt.Errorf("timestamp nonce: %w", err)
 	}
-	req, err := timestamp.CreateRequest(bytes.NewReader(data), &timestamp.RequestOptions{
-		Hash: crypto.SHA384, Certificates: true, Nonce: nonce,
-	})
+	req, err := (&timestamp.Request{
+		HashAlgorithm: crypto.SHA384, HashedMessage: digest, Certificates: true, Nonce: nonce,
+	}).Marshal()
 	if err != nil {
 		return nil, fmt.Errorf("build timestamp request: %w", err)
 	}
@@ -103,7 +106,7 @@ func (c Client) Stamp(ctx context.Context, data []byte) ([]byte, error) {
 	if ts.Nonce == nil || ts.Nonce.Cmp(nonce) != 0 {
 		return nil, errors.New("TSA reply does not answer our request (nonce mismatch)")
 	}
-	info, err := Verify(ts.RawToken, data, c.Roots)
+	info, err := Verify(ts.RawToken, digest, c.Roots)
 	if err != nil {
 		return nil, fmt.Errorf("TSA %s: %w", c.URL, err)
 	}
@@ -117,11 +120,11 @@ func (c Client) Stamp(ctx context.Context, data []byte) ([]byte, error) {
 	return ts.RawToken, nil
 }
 
-// Verify checks that token timestamps SHA-384(data) and is signed by exactly
+// Verify checks that token's imprint is the SHA-384 value digest and that it is signed by exactly
 // one TSA certificate that chains to roots with the time-stamping usage.
 // The chain is checked at the stamped time, so later certificate expiry
 // doesn't invalidate an old timestamp.
-func Verify(token, data []byte, roots *x509.CertPool) (Info, error) {
+func Verify(token, digest []byte, roots *x509.CertPool) (Info, error) {
 	if roots == nil {
 		// pkcs7 skips the whole chain check for nil roots: never allow that.
 		return Info{}, errors.New("no trusted timestamp-authority roots given")
@@ -130,7 +133,7 @@ func Verify(token, data []byte, roots *x509.CertPool) (Info, error) {
 	if err != nil {
 		return Info{}, fmt.Errorf("timestamp unreadable or badly signed: %w", err)
 	}
-	if err := checkImprint(ts, data); err != nil {
+	if err := checkImprint(ts, digest); err != nil {
 		return Info{}, err
 	}
 	p7, err := pkcs7.Parse(token)
@@ -175,9 +178,8 @@ func checkTSAUsage(c *x509.Certificate) error {
 	return errors.New("timestamp certificate's key usage is not marked critical")
 }
 
-func checkImprint(ts *timestamp.Timestamp, data []byte) error {
-	want := sha512.Sum384(data)
-	if ts.HashAlgorithm != crypto.SHA384 || !bytes.Equal(ts.HashedMessage, want[:]) {
+func checkImprint(ts *timestamp.Timestamp, digest []byte) error {
+	if ts.HashAlgorithm != crypto.SHA384 || !bytes.Equal(ts.HashedMessage, digest) {
 		return errors.New("timestamp is for different data")
 	}
 	return nil

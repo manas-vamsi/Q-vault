@@ -154,6 +154,11 @@ func writeNew(path string, perm os.FileMode, v any) error {
 	if err != nil {
 		return fmt.Errorf("encode %s: %w", path, err)
 	}
+	return writeNewBytes(path, perm, b)
+}
+
+// writeNewBytes writes b to a file that must not exist yet.
+func writeNewBytes(path string, perm os.FileMode, b []byte) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("%s already exists, refusing to overwrite", path)

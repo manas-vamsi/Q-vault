@@ -20,7 +20,7 @@ import (
 const usage = `qvault - quantum-safe document sealing
 
   qvault keygen [-dir .]                                create a sealing key pair
-  qvault seal   [-key qvault.key] [-out qvault-proofs] [-trust certs/] [-python python] [-no-pdf-check] [-tsa URL]
+  qvault seal   [-key qvault.key] [-out qvault-proofs] [-trust certs/] [-python python] [-no-pdf-check] -tsa URL
                 [-chain qvault.chain] <folder>
   qvault verify [-pub qvault.pub] [-tsa-roots certs/] <file> <proof>
   qvault verify-chain [-pub qvault.pub] [-tsa-roots certs/] [-chain qvault.chain] [-anchors qvault.anchors]
@@ -100,15 +100,14 @@ func sealCmd(args []string) error {
 	if !*noPDF {
 		opts.PDF = pdfcheck.Checker{Python: *py, TrustDir: *trust}
 	}
-	if *tsaURL != "" {
-		roots, err := tsa.LoadRoots(*tsaRoots)
-		if err != nil {
-			return err
-		}
-		opts.TSA = tsa.Client{URL: *tsaURL, Roots: roots}
-	} else {
-		fmt.Println("note: no -tsa given, so the seal date comes only from this computer's clock")
+	if *tsaURL == "" {
+		return fmt.Errorf("seal needs -tsa <url> (a trusted timestamp is part of every RFC 4998 proof), e.g. -tsa http://timestamp.digicert.com")
 	}
+	roots, err := tsa.LoadRoots(*tsaRoots)
+	if err != nil {
+		return err
+	}
+	opts.TSA = tsa.Client{URL: *tsaURL, Roots: roots}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 	res, err := seal.SealDir(ctx, k, fs.Arg(0), *out, opts)
@@ -244,12 +243,8 @@ func verify(args []string) error {
 		fmt.Println("INVALID:", err)
 		os.Exit(1)
 	}
-	if ts != nil {
-		fmt.Printf("VALID: file is unchanged since %s (trusted timestamp by %s); quantum-safe seal is genuine\n",
-			ts.Time.Format(time.RFC3339), ts.TSA)
-	} else {
-		fmt.Printf("VALID: file is unchanged since %s (sealer's clock, no trusted timestamp); quantum-safe seal is genuine\n", p.Seal.SealedAt)
-	}
+	fmt.Printf("VALID: file is unchanged since %s (trusted timestamp by %s); quantum-safe seal is genuine\n",
+		ts.Time.Format(time.RFC3339), ts.TSA)
 	fmt.Printf("Sealed as: %s\n", pdfcheck.Clean(p.File))
 	checkInChain(pub, roots, p, *chain, *anchors)
 	if v := p.Validation; v != nil {

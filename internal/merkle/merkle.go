@@ -1,90 +1,110 @@
-// Package merkle builds SHA-384 Merkle trees with inclusion proofs.
-// Leaves and inner nodes use different prefixes (as in RFC 6962), so an
-// inner node can never be passed off as a leaf.
+// Package merkle builds and checks SHA-384 hash trees exactly as RFC 4998
+// (Evidence Record Syntax) section 4 defines them: at every node the child
+// hashes are sorted in binary ascending order, concatenated and hashed, and a
+// proof is a "reduced hash tree", a list of partial hash trees.
 package merkle
 
 import (
+	"bytes"
 	"crypto/sha512"
 	"errors"
+	"slices"
 )
 
-const (
-	leafPrefix = 0x00
-	nodePrefix = 0x01
-)
-
-// Step is one sibling hash on the path from a leaf to the root.
-// Left reports whether the sibling sits on the left side.
-type Step struct {
-	Hash []byte `json:"hash"`
-	Left bool   `json:"left"`
+// Build hashes data object groups into a tree. groups[i] holds the hashes of
+// the data objects in group i (Q-Vault uses two: document and metadata).
+// It returns the root and, per group, its reduced hash tree: the first list
+// is the group's own hashes, each later list the sibling hashes one level up.
+// An odd node at the end of a level joins the previous pair (a group of
+// three), which RFC 4998 allows, so every list has at least one entry.
+func Build(groups [][][]byte) (root []byte, rhts [][][][]byte, err error) {
+	if len(groups) == 0 {
+		return nil, nil, errors.New("merkle: no data")
+	}
+	level := make([][]byte, len(groups))
+	pos := make([]int, len(groups))
+	rhts = make([][][][]byte, len(groups))
+	for i, g := range groups {
+		// ponytail: groups of one would need RFC 4998's special first list; Q-Vault never makes them.
+		if len(g) < 2 {
+			return nil, nil, errors.New("merkle: each group needs at least two hashes")
+		}
+		first := sortedCopy(g)
+		level[i] = hashSorted(first)
+		rhts[i] = [][][]byte{first}
+		pos[i] = i
+	}
+	for len(level) > 1 {
+		parts := partition(len(level))
+		next := make([][]byte, len(parts))
+		parent := make([]int, len(level))
+		for p, r := range parts {
+			next[p] = hashSorted(level[r[0]:r[1]])
+			for k := r[0]; k < r[1]; k++ {
+				parent[k] = p
+			}
+		}
+		for i, k := range pos {
+			r := parts[parent[k]]
+			var sib [][]byte
+			for j := r[0]; j < r[1]; j++ {
+				if j != k {
+					sib = append(sib, level[j])
+				}
+			}
+			rhts[i] = append(rhts[i], sortedCopy(sib))
+			pos[i] = parent[k]
+		}
+		level = next
+	}
+	return level[0], rhts, nil
 }
 
-// LeafHash turns a document digest into a tree leaf.
-func LeafHash(digest []byte) []byte {
-	return sum(leafPrefix, digest)
+// partition splits n nodes into pairs, with a final group of three if n is odd.
+func partition(n int) [][2]int {
+	var parts [][2]int
+	for j := 0; j < n; j += 2 {
+		if n-j == 3 {
+			return append(parts, [2]int{j, n})
+		}
+		parts = append(parts, [2]int{j, j + 2})
+	}
+	return parts
 }
 
-func nodeHash(left, right []byte) []byte {
-	return sum(nodePrefix, left, right)
+// Root follows RFC 4998 section 4.3: h must be in the first list; each list
+// (plus the hash computed so far) is sorted, concatenated and hashed.
+// An empty reduced hash tree means the timestamp covers h directly.
+func Root(h []byte, rht [][][]byte) ([]byte, error) {
+	if len(rht) == 0 {
+		return h, nil
+	}
+	if !slices.ContainsFunc(rht[0], func(x []byte) bool { return bytes.Equal(x, h) }) {
+		return nil, errors.New("hash is not in the first list of the reduced hash tree")
+	}
+	cur := hashSorted(rht[0])
+	for _, list := range rht[1:] {
+		cur = hashSorted(append(slices.Clone(list), cur))
+	}
+	return cur, nil
 }
 
-func sum(prefix byte, parts ...[]byte) []byte {
+// Sum is the tree's hash function H.
+func Sum(b []byte) []byte {
+	h := sha512.Sum384(b)
+	return h[:]
+}
+
+func hashSorted(hs [][]byte) []byte {
 	h := sha512.New384()
-	h.Write([]byte{prefix})
-	for _, p := range parts {
-		h.Write(p)
+	for _, x := range sortedCopy(hs) {
+		h.Write(x)
 	}
 	return h.Sum(nil)
 }
 
-// Build returns the root over the given document digests and one inclusion
-// proof per digest (same order). An odd node at the end of a level is carried
-// up unchanged.
-func Build(digests [][]byte) (root []byte, proofs [][]Step, err error) {
-	if len(digests) == 0 {
-		return nil, nil, errors.New("merkle: no leaves")
-	}
-	level := make([][]byte, len(digests))
-	pos := make([]int, len(digests))
-	for i, d := range digests {
-		level[i] = LeafHash(d)
-		pos[i] = i
-	}
-	proofs = make([][]Step, len(digests))
-
-	for len(level) > 1 {
-		for i, p := range pos {
-			switch {
-			case p%2 == 1:
-				proofs[i] = append(proofs[i], Step{Hash: level[p-1], Left: true})
-			case p+1 < len(level):
-				proofs[i] = append(proofs[i], Step{Hash: level[p+1], Left: false})
-			}
-			pos[i] = p / 2
-		}
-		next := make([][]byte, 0, (len(level)+1)/2)
-		for j := 0; j < len(level); j += 2 {
-			if j+1 < len(level) {
-				next = append(next, nodeHash(level[j], level[j+1]))
-			} else {
-				next = append(next, level[j])
-			}
-		}
-		level = next
-	}
-	return level[0], proofs, nil
-}
-
-// RootFromProof recomputes the root from a document digest and its proof.
-func RootFromProof(digest []byte, proof []Step) []byte {
-	h := LeafHash(digest)
-	for _, s := range proof {
-		if s.Left {
-			h = nodeHash(s.Hash, h)
-		} else {
-			h = nodeHash(h, s.Hash)
-		}
-	}
-	return h
+func sortedCopy(hs [][]byte) [][]byte {
+	out := slices.Clone(hs)
+	slices.SortFunc(out, bytes.Compare)
+	return out
 }

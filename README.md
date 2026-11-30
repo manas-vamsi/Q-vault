@@ -78,7 +78,7 @@ export QVAULT_PYTHON=.venv/Scripts/python                                 # Linu
 go build -o qvault ./cmd/qvault
 ./qvault keygen                                  # writes qvault.key (secret) and qvault.pub
 ./qvault seal -trust trusted-roots/ -tsa http://timestamp.digicert.com ./documents   # check PDFs, timestamp, seal
-./qvault verify ./documents/deed.pdf qvault-proofs/deed.pdf.<batch>.qvproof
+./qvault verify ./documents/deed.pdf qvault-proofs/deed.pdf.<batch>.ers
 ./qvault publish                                 # fix the chain head in the public Rekor log (only a hash is sent)
 ./qvault verify-chain                            # check that no past batch was removed or rewritten
 ```
@@ -93,10 +93,11 @@ The PDF helper runs Python in isolated mode (`-I`), so install pyHanko in a virt
 
 ## Roadmap
 
-- [x] **MVP:** `qvault keygen`, `qvault seal <folder>` and `qvault verify <file> <proof>`, with Merkle batching and hybrid SLH-DSA + ML-DSA root signatures (JSON proofs for now)
+- [x] **MVP:** `qvault keygen`, `qvault seal <folder>` and `qvault verify <file> <proof>`, with Merkle batching and hybrid SLH-DSA + ML-DSA root signatures
 - [x] PDF signature check before sealing (pyHanko), with the result bound into the seal
 - [ ] Online revocation checks (OCSP/CRL) and full long-term validation
-- [ ] RFC 4998 Evidence Record encoding
+- [x] Proofs are RFC 4998 Evidence Records (`.ers`, DER): any ERS tool can check document -> timestamp; Q-Vault also checks its post-quantum seal attribute
+- [ ] Evidence renewal (RFC 4998 timestamp and hash-tree renewal)
 - [x] Trusted timestamps (RFC 3161) from any public TSA, bound under the PQC seal
 - [x] Seal chain: every batch links to the previous one (`qvault verify-chain`)
 - [x] Publish chain heads to a public append-only log (Sigstore Rekor) with offline-verifiable receipts (`qvault publish`)
