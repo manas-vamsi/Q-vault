@@ -76,7 +76,7 @@ python -m venv .venv && .venv/Scripts/pip install -r requirements.txt   # Linux/
 export QVAULT_PYTHON=.venv/Scripts/python                                 # Linux/macOS: .venv/bin/python
 
 go build -o qvault ./cmd/qvault
-./qvault keygen                                  # writes qvault.key (secret) and qvault.pub
+./qvault keygen                                  # writes qvault.key (secret, passphrase-protected) and qvault.pub
 ./qvault seal -trust trusted-roots/ -tsa http://timestamp.digicert.com ./documents   # check PDFs, timestamp, seal
 ./qvault verify ./documents/deed.pdf qvault-proofs/deed.pdf.<batch>.ers
 ./qvault publish                                 # fix the chain head in the public Rekor log (only a hash is sent)
@@ -140,7 +140,8 @@ QVAULT_VERIFY=1 go test -run Verif ./internal/seal/ ./internal/lock/   # exhaust
 - [x] Publish chain heads to a public append-only log (Sigstore Rekor) with offline-verifiable receipts (`qvault publish`)
 - [x] **Lock:** quantum-safe encryption of files and folders, and sharing without re-encryption (`qvault lock`, `unlock`, `share`)
 - [x] Lock: remove access (`qvault revoke`, re-encryption) and author signatures (`lock -sign`, `unlock -author`)
-- [ ] Keys in HSM/KMS
+- [x] Passphrase-protected private keys (Argon2id + AES-256-GCM): `keygen` and `lock-keygen` protect new keys; `protect-key` protects existing ones; scripts can use `QVAULT_PASSPHRASE`
+- [ ] Keys in cloud KMS (Google Cloud KMS supports both ML-DSA-87 and SLH-DSA-SHA2-128s) and on-premise HSMs (PKCS#11 3.2)
 - [ ] Sealed, tamper-proof access logs
 - [ ] Connectors (Google Drive, Microsoft 365, Zoho, and others)
 - [x] Offline browser verifier: one self-contained HTML page (Go compiled to WebAssembly), nothing uploaded

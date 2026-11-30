@@ -19,7 +19,8 @@ import (
 
 const usage = `qvault - quantum-safe document sealing
 
-  qvault keygen [-dir .]                                create a sealing key pair
+  qvault keygen [-dir .] [-no-passphrase]              create a sealing key pair (passphrase-protected)
+  qvault protect-key <qvault.key|lock.key>             add passphrase protection to an existing key
   qvault seal   [-key qvault.key] [-out qvault-proofs] [-trust certs/] [-python python] [-no-pdf-check] -tsa URL
                 [-chain qvault.chain] <folder>
   qvault verify [-pub qvault.pub] [-tsa-roots certs/] <file> <proof>
@@ -28,7 +29,7 @@ const usage = `qvault - quantum-safe document sealing
   qvault renew  [-key qvault.key] -tsa URL [-tsa-roots certs/] [-chain qvault.chain] <proof.ers|folder>...
 
   Lock (quantum-safe encryption):
-  qvault lock-keygen [-dir .]
+  qvault lock-keygen [-dir .] [-no-passphrase]
   qvault lock   [-to lock.pub[,other.pub]] [-out qvault-locked] <file|folder>
   qvault unlock [-key lock.key] [-out qvault-unlocked] <file.qvlock|folder>
   qvault share  [-key lock.key] -to their.pub <file.qvlock>
@@ -61,6 +62,8 @@ func main() {
 		err = lockCmd(os.Args[2:])
 	case "unlock":
 		err = unlockCmd(os.Args[2:])
+	case "protect-key":
+		err = protectKeyCmd(os.Args[2:])
 	case "revoke":
 		err = revokeCmd(os.Args[2:])
 	case "share":
@@ -78,12 +81,17 @@ func main() {
 func keygen(args []string) error {
 	fs := flag.NewFlagSet("keygen", flag.ExitOnError)
 	dir := fs.String("dir", ".", "where to write qvault.key and qvault.pub")
+	noPass := fs.Bool("no-passphrase", false, "do not protect qvault.key with a passphrase (not recommended)")
 	fs.Parse(args)
+	pass, err := newKeyPassphrase(*noPass)
+	if err != nil {
+		return err
+	}
 	k, err := seal.GenerateKey()
 	if err != nil {
 		return err
 	}
-	if err := seal.WriteKeyPair(*dir, k); err != nil {
+	if err := seal.WriteKeyPairProtected(*dir, k, pass); err != nil {
 		return err
 	}
 	fmt.Printf("Wrote %s (keep secret) and %s (share freely)\n",
@@ -113,7 +121,7 @@ func sealCmd(args []string) error {
 			return fmt.Errorf("%s is inside the folder being sealed; keep keys and the chain outside it", f)
 		}
 	}
-	k, err := seal.LoadPrivateKey(*key)
+	k, err := loadSealPrivate(*key)
 	if err != nil {
 		return err
 	}

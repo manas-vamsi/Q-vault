@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"github.com/cloudflare/circl/sign/slhdsa"
+	"github.com/manas-vamsi/Q-vault/internal/keyfile"
 )
 
 // ponytail: SLH-DSA-SHA2-128s keeps each proof ~17 KB; 256s is the
@@ -60,9 +61,14 @@ func (k *PrivateKey) Public() *PublicKey {
 	return &PublicKey{mldsa: k.mldsa.PublicKey(), slh: k.slh.PublicKey()}
 }
 
-// WriteKeyPair saves a new key pair into dir. It never overwrites existing
-// keys: losing a sealing key would orphan every proof made with it.
-func WriteKeyPair(dir string, k *PrivateKey) error {
+// WriteKeyPair saves a new key pair into dir with an unprotected private
+// key file. It never overwrites existing keys: losing a sealing key would
+// orphan every proof made with it.
+func WriteKeyPair(dir string, k *PrivateKey) error { return WriteKeyPairProtected(dir, k, nil) }
+
+// WriteKeyPairProtected is WriteKeyPair with the private key file encrypted
+// under pass (see package keyfile); a nil pass leaves it unprotected.
+func WriteKeyPairProtected(dir string, k *PrivateKey, pass []byte) error {
 	slhPriv, err := k.slh.MarshalBinary()
 	if err != nil {
 		return fmt.Errorf("encode SLH-DSA private key: %w", err)
@@ -78,10 +84,17 @@ func WriteKeyPair(dir string, k *PrivateKey) error {
 			return fmt.Errorf("%s already exists, refusing to overwrite", filepath.Join(dir, name))
 		}
 	}
-	// ponytail: private key stored unencrypted (0600, ignored on Windows); HSM/KMS before production.
-	if err := writeNew(filepath.Join(dir, PrivKeyFile), 0o600, keyFile{
+	privJSON, err := json.MarshalIndent(keyFile{
 		Format: privFormat, MLDSA87: k.mldsa.Bytes(), SLHParam: slhParam.String(), SLHDSA: slhPriv,
-	}); err != nil {
+	}, "", "  ")
+	if err != nil {
+		return err
+	}
+	privBytes, err := keyfile.Protect(privJSON, pass)
+	if err != nil {
+		return err
+	}
+	if err := writeNewBytes(filepath.Join(dir, PrivKeyFile), 0o600, privBytes); err != nil {
 		return err
 	}
 	err = writeNew(filepath.Join(dir, PubKeyFile), 0o644, keyFile{
@@ -95,11 +108,19 @@ func WriteKeyPair(dir string, k *PrivateKey) error {
 	return err
 }
 
-// LoadPrivateKey reads a key written by WriteKeyPair.
-func LoadPrivateKey(path string) (*PrivateKey, error) {
-	kf, id, err := readKeyFile(path, privFormat)
+// LoadPrivateKey reads an unprotected private key file. A protected one
+// returns an error wrapping keyfile.ErrPassphraseNeeded.
+func LoadPrivateKey(path string) (*PrivateKey, error) { return LoadPrivateKeyWithPassphrase(path, nil) }
+
+// LoadPrivateKeyWithPassphrase reads a private key file, protected or not.
+func LoadPrivateKeyWithPassphrase(path string, pass []byte) (*PrivateKey, error) {
+	b, err := keyfile.ReadPrivate(path, pass)
 	if err != nil {
 		return nil, err
+	}
+	kf, id, err := parseKeyFile(b, privFormat)
+	if err != nil {
+		return nil, fmt.Errorf("key %s: %w", path, err)
 	}
 	m, err := mldsa.NewPrivateKey(mldsa.MLDSA87(), kf.MLDSA87)
 	if err != nil {
@@ -140,18 +161,6 @@ func ParsePublicKey(b []byte) (*PublicKey, error) {
 		return nil, fmt.Errorf("decode SLH-DSA public key: %w", err)
 	}
 	return &PublicKey{mldsa: m, slh: s}, nil
-}
-
-func readKeyFile(path, format string) (keyFile, slhdsa.ID, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return keyFile{}, 0, fmt.Errorf("read key %s: %w", path, err)
-	}
-	kf, id, err := parseKeyFile(b, format)
-	if err != nil {
-		return kf, 0, fmt.Errorf("key %s: %w", path, err)
-	}
-	return kf, id, nil
 }
 
 func parseKeyFile(b []byte, format string) (keyFile, slhdsa.ID, error) {

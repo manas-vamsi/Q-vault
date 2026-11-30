@@ -22,12 +22,17 @@ const lockExt = ".qvlock"
 func lockKeygen(args []string) error {
 	fs := flag.NewFlagSet("lock-keygen", flag.ExitOnError)
 	dir := fs.String("dir", ".", "where to write lock.key and lock.pub")
+	noPass := fs.Bool("no-passphrase", false, "do not protect lock.key with a passphrase (not recommended)")
 	fs.Parse(args)
+	pass, err := newKeyPassphrase(*noPass)
+	if err != nil {
+		return err
+	}
 	k, err := lock.GenerateKey()
 	if err != nil {
 		return err
 	}
-	if err := lock.WriteKeyPair(*dir, k); err != nil {
+	if err := lock.WriteKeyPairProtected(*dir, k, pass); err != nil {
 		return err
 	}
 	fmt.Printf("Wrote %s (keep secret) and %s (give to people who send you locked files). Key ID %s\n",
@@ -99,7 +104,7 @@ func unlockCmd(args []string) error {
 	if fs.NArg() != 1 {
 		return errors.New("unlock needs one .qvlock file or folder")
 	}
-	k, err := lock.LoadPrivateKey(*keyPath)
+	k, err := loadLockPrivate(*keyPath)
 	if err != nil {
 		return err
 	}
@@ -183,7 +188,7 @@ func revokeCmd(args []string) error {
 	if fs.NArg() != 1 || *keep == "" {
 		return errors.New("revoke needs -keep <lock.pub,...> and one .qvlock file or folder")
 	}
-	k, err := lock.LoadPrivateKey(*keyPath)
+	k, err := loadLockPrivate(*keyPath)
 	if err != nil {
 		return err
 	}
@@ -305,7 +310,7 @@ func loadSealKey(path string) (*seal.PrivateKey, error) {
 	if path == "" {
 		return nil, nil
 	}
-	return seal.LoadPrivateKey(path)
+	return loadSealPrivate(path)
 }
 
 func loadLockPubs(list string) ([]hpke.PublicKey, error) {
@@ -326,7 +331,7 @@ func loadAuthor(path string) (lock.Author, error) {
 	if path == "" {
 		return nil, nil
 	}
-	k, err := seal.LoadPrivateKey(path)
+	k, err := loadSealPrivate(path)
 	if err != nil {
 		return nil, err
 	}
@@ -341,7 +346,7 @@ func shareCmd(args []string) error {
 	if fs.NArg() != 1 || *to == "" {
 		return errors.New("share needs -to <their lock.pub> and one .qvlock file")
 	}
-	k, err := lock.LoadPrivateKey(*keyPath)
+	k, err := loadLockPrivate(*keyPath)
 	if err != nil {
 		return err
 	}

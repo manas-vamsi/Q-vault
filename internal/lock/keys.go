@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/manas-vamsi/Q-vault/internal/keyfile"
 )
 
 const (
@@ -29,10 +31,14 @@ func GenerateKey() (hpke.PrivateKey, error) {
 	return kem.GenerateKey()
 }
 
-// WriteKeyPair saves lock.key (secret) and lock.pub (share freely) in dir.
-// It never overwrites existing keys: losing a Lock key loses every file
-// locked only to it.
-func WriteKeyPair(dir string, k hpke.PrivateKey) error {
+// WriteKeyPair saves lock.key (secret, unprotected) and lock.pub (share
+// freely) in dir. It never overwrites existing keys: losing a Lock key loses
+// every file locked only to it.
+func WriteKeyPair(dir string, k hpke.PrivateKey) error { return WriteKeyPairProtected(dir, k, nil) }
+
+// WriteKeyPairProtected is WriteKeyPair with lock.key encrypted under pass
+// (see package keyfile); a nil pass leaves it unprotected.
+func WriteKeyPairProtected(dir string, k hpke.PrivateKey, pass []byte) error {
 	priv, pub := filepath.Join(dir, PrivKeyFile), filepath.Join(dir, PubKeyFile)
 	for _, p := range []string{priv, pub} {
 		if _, err := os.Stat(p); err == nil {
@@ -44,8 +50,15 @@ func WriteKeyPair(dir string, k hpke.PrivateKey) error {
 		return fmt.Errorf("encode lock key: %w", err)
 	}
 	id := KeyID(k.PublicKey())
-	// ponytail: private key stored unencrypted (0600, ignored on Windows); HSM/KMS before production.
-	if err := writeNew(priv, 0o600, keyFile{Format: privFormat, KEM: kemName, KeyID: id, Key: kb}); err != nil {
+	privJSON, err := json.MarshalIndent(keyFile{Format: privFormat, KEM: kemName, KeyID: id, Key: kb}, "", "  ")
+	if err != nil {
+		return err
+	}
+	privBytes, err := keyfile.Protect(privJSON, pass)
+	if err != nil {
+		return err
+	}
+	if err := writeNewBytes(priv, 0o600, privBytes); err != nil {
 		return err
 	}
 	if err := writeNew(pub, 0o644, keyFile{Format: pubFormat, KEM: kemName, KeyID: id, Key: k.PublicKey().Bytes()}); err != nil {
@@ -55,9 +68,19 @@ func WriteKeyPair(dir string, k hpke.PrivateKey) error {
 	return nil
 }
 
-// LoadPrivateKey reads a lock.key file.
+// LoadPrivateKey reads an unprotected lock.key file. A protected one
+// returns an error wrapping keyfile.ErrPassphraseNeeded.
 func LoadPrivateKey(path string) (hpke.PrivateKey, error) {
-	kf, err := readKey(path, privFormat)
+	return LoadPrivateKeyWithPassphrase(path, nil)
+}
+
+// LoadPrivateKeyWithPassphrase reads a lock.key file, protected or not.
+func LoadPrivateKeyWithPassphrase(path string, pass []byte) (hpke.PrivateKey, error) {
+	b, err := keyfile.ReadPrivate(path, pass)
+	if err != nil {
+		return nil, err
+	}
+	kf, err := parseKey(b, path, privFormat)
 	if err != nil {
 		return nil, err
 	}
@@ -85,11 +108,15 @@ func LoadPublicKey(path string) (hpke.PublicKey, error) {
 }
 
 func readKey(path, format string) (keyFile, error) {
-	var kf keyFile
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return kf, fmt.Errorf("read %s: %w", path, err)
+		return keyFile{}, fmt.Errorf("read %s: %w", path, err)
 	}
+	return parseKey(b, path, format)
+}
+
+func parseKey(b []byte, path, format string) (keyFile, error) {
+	var kf keyFile
 	if err := json.Unmarshal(b, &kf); err != nil {
 		return kf, fmt.Errorf("%s: not a Q-Vault Lock key: %w", path, err)
 	}
@@ -104,6 +131,10 @@ func writeNew(path string, perm os.FileMode, v any) error {
 	if err != nil {
 		return err
 	}
+	return writeNewBytes(path, perm, b)
+}
+
+func writeNewBytes(path string, perm os.FileMode, b []byte) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("%s already exists, refusing to overwrite", path)

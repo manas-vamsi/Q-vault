@@ -37,8 +37,19 @@ func TestMain(m *testing.M) {
 // run executes qvault in dir and returns its combined output and exit code.
 func run(t *testing.T, dir string, args ...string) (string, int) {
 	t.Helper()
+	return runEnv(t, dir, []string{passphraseEnv + "=" + testPassphrase}, args...)
+}
+
+// testPassphrase protects every key the tests create.
+const testPassphrase = "test passphrase, not secret"
+
+// runEnv is run with extra environment variables (and none of the test
+// passphrase unless given).
+func runEnv(t *testing.T, dir string, env []string, args ...string) (string, int) {
+	t.Helper()
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = dir
+	cmd.Env = append(withoutPassphrase(os.Environ()), env...)
 	out, err := cmd.CombinedOutput()
 	code := 0
 	if ee, ok := err.(*exec.ExitError); ok {

@@ -33,7 +33,7 @@ func renewCmd(args []string) error {
 	if *chain == "" {
 		*chain = filepath.Join(filepath.Dir(*key), chainFile)
 	}
-	k, err := seal.LoadPrivateKey(*key)
+	k, err := loadSealPrivate(*key)
 	if err != nil {
 		return err
 	}
