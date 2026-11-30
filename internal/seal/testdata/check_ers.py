@@ -75,15 +75,12 @@ def sha384_sorted(hashes: list[bytes]) -> bytes:
     return hashlib.sha384(b"".join(sorted(hashes))).digest()
 
 
-def main(ers_path: str, doc_path: str) -> None:
-    er = EvidenceRecord.load(open(ers_path, "rb").read(), strict=True)
-    assert er["version"].native == 1, "version"
-    ats = er["archive_time_stamp_sequence"][0][0]
+def check_stamp(ats: ArchiveTimeStamp, h: bytes, what: str) -> None:
+    """RFC 4998 sections 4.3 and 5.3: h is in the first list, and the
+    timestamp's imprint is the root computed from the reduced hash tree."""
     assert ats["digest_algorithm"]["algorithm"].native == "sha384", "digest algorithm"
-
-    h = hashlib.sha384(open(doc_path, "rb").read()).digest()
     lists = [[x.native for x in pht] for pht in ats["reduced_hashtree"]]
-    assert h in lists[0], "document hash not in first list"
+    assert h in lists[0], what + " not in first list"
     cur = sha384_sorted(lists[0])
     for lst in lists[1:]:
         cur = sha384_sorted(lst + [cur])
@@ -96,8 +93,21 @@ def main(ers_path: str, doc_path: str) -> None:
     assert mi["hash_algorithm"]["algorithm"].native == "sha384", "imprint algorithm"
     assert mi["hashed_message"].native == cur, "timestamp does not cover the tree root"
 
-    oids = [a["type"].dotted for a in ats["attributes"]]
-    print("OK", " ".join(oids))
+
+def main(ers_path: str, doc_path: str) -> None:
+    er = EvidenceRecord.load(open(ers_path, "rb").read(), strict=True)
+    assert er["version"].native == 1, "version"
+    chain = er["archive_time_stamp_sequence"][0]
+
+    # The initial archive timestamp covers the document; each timestamp
+    # renewal covers the hash of the previous timeStamp field (section 5.2).
+    h = hashlib.sha384(open(doc_path, "rb").read()).digest()
+    for i, ats in enumerate(chain):
+        check_stamp(ats, h, "document hash" if i == 0 else "previous timestamp hash")
+        h = hashlib.sha384(ats["time_stamp"].dump()).digest()
+
+    oids = [a["type"].dotted for a in chain[0]["attributes"]]
+    print("OK", " ".join(oids), "renewals=%d" % (len(chain) - 1))
 
 
 if __name__ == "__main__":

@@ -264,3 +264,35 @@ func TestCLIEdgeCases(t *testing.T) {
 		ok(t, dir, "Locked 2 files", "lock", "-to", pub, "-out", filepath.Join("docs", "locked-inside2"), "docs")
 	})
 }
+
+func TestRenewFlow(t *testing.T) {
+	dir := t.TempDir()
+	srv := tsatest.New(t)
+	write(t, filepath.Join(dir, "tsa-roots", "root.pem"), string(srv.RootPEM))
+	write(t, filepath.Join(dir, "docs", "deed.txt"), "sale deed")
+	write(t, filepath.Join(dir, "docs", "offer.txt"), "offer letter")
+	ok(t, dir, "keep secret", "keygen", "-dir", mkdir(t, dir, "keys"))
+	key, pub := filepath.Join("keys", "qvault.key"), filepath.Join("keys", "qvault.pub")
+	chain := filepath.Join("keys", "qvault.chain")
+	roots := []string{"-tsa-roots", "tsa-roots"}
+	ok(t, dir, "Sealed 2 files", "seal", "-key", key, "-no-pdf-check", "-tsa", srv.URL, "-tsa-roots", "tsa-roots", "docs")
+	mkdir(t, dir, "empty")
+
+	fails(t, dir, "needs -tsa", "renew", "-key", key, "qvault-proofs")
+	fails(t, dir, "no .ers proof files", "renew", "-key", key, "-tsa", srv.URL, "-tsa-roots", "tsa-roots", "empty")
+	ok(t, dir, "Renewed 2 proofs", "renew", "-key", key, "-tsa", srv.URL, "-tsa-roots", "tsa-roots", "qvault-proofs")
+	ok(t, dir, "Renewed 1 proofs", "renew", "-key", key, "-tsa", srv.URL, "-tsa-roots", "tsa-roots", proofOf(t, dir, "deed.txt"))
+
+	out := ok(t, dir, "VALID", append([]string{"verify", "-pub", pub, "-chain", chain}, append(roots, filepath.Join("docs", "deed.txt"), proofOf(t, dir, "deed.txt"))...)...)
+	for _, want := range []string{"Renewed 2 time(s)", "Renew this proof before", "Batch #0 is in the chain"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("verify output lacks %q:\n%s", want, out)
+		}
+	}
+	ok(t, dir, "CHAIN OK: 3 batches", append([]string{"verify-chain", "-pub", pub, "-chain", chain}, roots...)...)
+
+	t.Run("renewed proof of an edited document is INVALID", func(t *testing.T) {
+		write(t, filepath.Join(dir, "docs", "offer.txt"), "offer letter (edited)")
+		fails(t, dir, "INVALID", append([]string{"verify", "-pub", pub}, append(roots, filepath.Join("docs", "offer.txt"), proofOf(t, dir, "offer.txt"))...)...)
+	})
+}

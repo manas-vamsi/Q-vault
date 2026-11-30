@@ -47,8 +47,9 @@ var HTTPClient = &http.Client{
 
 // Info is what a verified timestamp proves.
 type Info struct {
-	Time time.Time
-	TSA  string // subject of the TSA's signing certificate
+	Time       time.Time
+	TSA        string    // subject of the TSA's signing certificate
+	ValidUntil time.Time // the signing certificate's expiry: renew before this
 }
 
 // Client requests timestamps from one TSA URL. Roots must trust the TSA:
@@ -122,9 +123,16 @@ func (c Client) Stamp(ctx context.Context, digest []byte) ([]byte, error) {
 
 // Verify checks that token's imprint is the SHA-384 value digest and that it is signed by exactly
 // one TSA certificate that chains to roots with the time-stamping usage.
-// The chain is checked at the stamped time, so later certificate expiry
-// doesn't invalidate an old timestamp.
+// The chain is checked at the stamped time.
 func Verify(token, digest []byte, roots *x509.CertPool) (Info, error) {
+	return VerifyAt(token, digest, roots, time.Time{})
+}
+
+// VerifyAt is Verify with the certificate chain checked at time at (the
+// stamped time if at is zero). Evidence renewal uses it to require that an
+// old timestamp was still valid when it was renewed, and that the newest one
+// is valid now.
+func VerifyAt(token, digest []byte, roots *x509.CertPool, at time.Time) (Info, error) {
 	if roots == nil {
 		// pkcs7 skips the whole chain check for nil roots: never allow that.
 		return Info{}, errors.New("no trusted timestamp-authority roots given")
@@ -147,12 +155,19 @@ func Verify(token, digest []byte, roots *x509.CertPool) (Info, error) {
 	if signer == nil {
 		return Info{}, errors.New("timestamp carries no TSA certificate")
 	}
+	checkAt := ts.Time
+	if !at.IsZero() {
+		if at.Before(ts.Time) {
+			return Info{}, errors.New("timestamp is checked at a time before it was made")
+		}
+		checkAt = at
+	}
 	inter := x509.NewCertPool()
 	for _, c := range p7.Certificates {
 		inter.AddCert(c)
 	}
 	if err := p7.VerifyWithOpts(x509.VerifyOptions{
-		Roots: roots, Intermediates: inter, CurrentTime: ts.Time,
+		Roots: roots, Intermediates: inter, CurrentTime: checkAt,
 		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageTimeStamping},
 	}); err != nil {
 		return Info{}, fmt.Errorf("timestamp authority not trusted: %w", err)
@@ -160,7 +175,7 @@ func Verify(token, digest []byte, roots *x509.CertPool) (Info, error) {
 	if err := checkTSAUsage(signer); err != nil {
 		return Info{}, err
 	}
-	return Info{Time: ts.Time.UTC(), TSA: signer.Subject.String()}, nil
+	return Info{Time: ts.Time.UTC(), TSA: signer.Subject.String(), ValidUntil: signer.NotAfter.UTC()}, nil
 }
 
 // checkTSAUsage enforces RFC 3161 section 2.3: the signing certificate's

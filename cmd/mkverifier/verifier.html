@@ -144,6 +144,7 @@
         <dt>Date vouched by</dt><dd>${esc(r.tsa)}</dd>
         <dt>Signatures</dt><dd>ML-DSA-87 + SLH-DSA (both checked)</dd>
         <dt>Batch</dt><dd>#${esc(r.batch)}</dd>
+        <dt>Renewed</dt><dd>${r.renewals ? esc(r.renewals) + " time(s)" : "not yet"}; renew before ${esc(new Date(r.renewBy).toLocaleDateString())}</dd>
         ${r.pdf ? `<dt>PDF signatures when sealed</dt><dd>${esc(r.pdf)}</dd>` : ""}
       </dl>
       ${renamed}

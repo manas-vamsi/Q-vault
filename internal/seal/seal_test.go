@@ -96,9 +96,15 @@ func proofFor(t *testing.T, proofs, rel string) string {
 	return m[0]
 }
 
-// tamper decodes a proof, lets edit change it, and writes the result to a
-// new file, so tests can simulate an attacker editing an evidence record.
-func tamper(t *testing.T, proof string, edit func(rec *ers.Record, pl *payload)) string {
+// tamper decodes a proof, lets edit change its initial archive timestamp,
+// and writes the result to a new file, so tests can simulate an attacker
+// editing an evidence record.
+func tamper(t *testing.T, proof string, edit func(st *ers.Stamp, pl *payload)) string {
+	return tamperStamp(t, proof, 0, edit)
+}
+
+// tamperStamp is tamper for archive timestamp i (0 = initial seal).
+func tamperStamp(t *testing.T, proof string, i int, edit func(st *ers.Stamp, pl *payload)) string {
 	t.Helper()
 	der, _ := os.ReadFile(proof)
 	rec, err := ers.Unmarshal(der)
@@ -106,11 +112,11 @@ func tamper(t *testing.T, proof string, edit func(rec *ers.Record, pl *payload))
 		t.Fatal(err)
 	}
 	var pl payload
-	if err := json.Unmarshal(rec.Seal, &pl); err != nil {
+	if err := json.Unmarshal(rec.Stamps[i].Seal, &pl); err != nil {
 		t.Fatal(err)
 	}
-	edit(&rec, &pl)
-	rec.Seal, _ = json.Marshal(pl)
+	edit(&rec.Stamps[i], &pl)
+	rec.Stamps[i].Seal, _ = json.Marshal(pl)
 	out, err := ers.Marshal(rec)
 	if err != nil {
 		t.Fatal(err)
@@ -146,11 +152,11 @@ func TestSealAndVerify(t *testing.T) {
 		der, _ := os.ReadFile(proofFor(t, proofs, "hr/nda.pdf"))
 		rec, _ := ers.Unmarshal(der)
 		doc, _ := os.ReadFile(nda)
-		root, err := merkle.Root(merkle.Sum(doc), rec.ReducedHashtree)
+		root, err := merkle.Root(merkle.Sum(doc), rec.Stamps[0].ReducedHashtree)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := tsa.Verify(rec.TimeStamp, root, testRoots); err != nil {
+		if _, err := tsa.Verify(rec.Stamps[0].TimeStamp, root, testRoots); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -171,21 +177,21 @@ func TestSealAndVerify(t *testing.T) {
 
 	tests := []struct {
 		name string
-		edit func(rec *ers.Record, pl *payload)
+		edit func(st *ers.Stamp, pl *payload)
 	}{
-		{"backdated seal", func(_ *ers.Record, pl *payload) { pl.Seal.SealedAt = "2001-01-01T00:00:00Z" }},
-		{"edited PDF check", func(_ *ers.Record, pl *payload) {
+		{"backdated seal", func(_ *ers.Stamp, pl *payload) { pl.Seal.SealedAt = "2001-01-01T00:00:00Z" }},
+		{"edited PDF check", func(_ *ers.Stamp, pl *payload) {
 			editMeta(pl, func(m *Meta) { m.Validation.Signatures[0].Trusted = true })
 		}},
-		{"renamed document", func(_ *ers.Record, pl *payload) {
+		{"renamed document", func(_ *ers.Stamp, pl *payload) {
 			editMeta(pl, func(m *Meta) { m.File = "hr/someone-elses-deed.pdf" })
 		}},
-		{"swapped timestamp", func(rec *ers.Record, _ *payload) {
+		{"swapped timestamp", func(st *ers.Stamp, _ *payload) {
 			other, _ := newTSA(t)
-			rec.TimeStamp, _ = other.Stamp(context.Background(), merkle.Sum([]byte("other")))
+			st.TimeStamp, _ = other.Stamp(context.Background(), merkle.Sum([]byte("other")))
 		}},
-		{"extra hash in first list", func(rec *ers.Record, _ *payload) {
-			rec.ReducedHashtree[0] = append(rec.ReducedHashtree[0], merkle.Sum([]byte("x")))
+		{"extra hash in first list", func(st *ers.Stamp, _ *payload) {
+			st.ReducedHashtree[0] = append(st.ReducedHashtree[0], merkle.Sum([]byte("x")))
 		}},
 	}
 	for _, tc := range tests {

@@ -72,6 +72,8 @@ func verify(doc, proof []byte, pubText, rootsText string) map[string]any {
 		"document": pdfcheck.Clean(p.File),
 		"batch":    int(p.Seal.Seq),
 		"pdf":      pdf,
+		"renewals": len(p.Renewals),
+		"renewBy":  p.RenewBy().Format(time.RFC3339),
 	}
 }
 

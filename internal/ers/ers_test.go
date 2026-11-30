@@ -10,11 +10,15 @@ import (
 func TestRoundTrip(t *testing.T) {
 	// A minimal stand-in for a TimeStampToken: any DER element works here.
 	token, _ := asn1.Marshal(asn1.RawValue{Tag: asn1.TagSequence, IsCompound: true, Class: asn1.ClassUniversal, Bytes: []byte{0x05, 0x00}})
-	in := Record{
-		ReducedHashtree: [][][]byte{{bytes.Repeat([]byte{1}, 48), bytes.Repeat([]byte{2}, 48)}, {bytes.Repeat([]byte{3}, 48)}},
-		TimeStamp:       token,
-		Seal:            []byte(`{"seq":0}`),
-	}
+	in := Record{Stamps: []Stamp{
+		{
+			ReducedHashtree: [][][]byte{{bytes.Repeat([]byte{1}, 48), bytes.Repeat([]byte{2}, 48)}, {bytes.Repeat([]byte{3}, 48)}},
+			TimeStamp:       token,
+			Seal:            []byte(`{"seq":0}`),
+		},
+		{ReducedHashtree: [][][]byte{{bytes.Repeat([]byte{4}, 48)}}, TimeStamp: token, Seal: []byte(`{"seq":1}`)},
+		{TimeStamp: token}, // a plain renewal: no hash tree, no Q-Vault attribute
+	}}
 	der, err := Marshal(in)
 	if err != nil {
 		t.Fatal(err)
@@ -23,8 +27,17 @@ func TestRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(out.TimeStamp, in.TimeStamp) || !bytes.Equal(out.Seal, in.Seal) || len(out.ReducedHashtree) != 2 {
-		t.Fatalf("round trip mismatch: %+v", out)
+	if len(out.Stamps) != 3 {
+		t.Fatalf("want 3 archive timestamps, got %d", len(out.Stamps))
+	}
+	for i, st := range out.Stamps {
+		want := in.Stamps[i]
+		if !bytes.Equal(st.TimeStamp, want.TimeStamp) || !bytes.Equal(st.Seal, want.Seal) || len(st.ReducedHashtree) != len(want.ReducedHashtree) {
+			t.Fatalf("stamp %d round trip mismatch: %+v", i, st)
+		}
+	}
+	if out.Stamps[2].Seal != nil {
+		t.Fatal("missing attribute must decode as nil")
 	}
 
 	t.Run("trailing data rejected", func(t *testing.T) {
@@ -75,8 +88,8 @@ func TestUnmarshalRejectsUnsupported(t *testing.T) {
 	v2.Version = 2
 	v0 := base
 	v0.Version = 0
-	renewed := base
-	renewed.Sequence = [][]archiveTimeStamp{{ats, ats}}
+	emptyChain := base
+	emptyChain.Sequence = [][]archiveTimeStamp{{}}
 	twoChains := base
 	twoChains.Sequence = [][]archiveTimeStamp{{ats}, {ats}}
 	noChains := base
@@ -91,7 +104,7 @@ func TestUnmarshalRejectsUnsupported(t *testing.T) {
 	dupValues.Sequence = [][]archiveTimeStamp{{twoValues}}
 
 	for name, er := range map[string]evidenceRecord{
-		"version 2": v2, "version 0": v0, "renewed chain": renewed, "two chains": twoChains,
+		"version 2": v2, "version 0": v0, "empty chain": emptyChain, "two chains": twoChains,
 		"no chains": noChains, "SHA-256 tree": wrongHash, "attribute with two values": dupValues,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -103,7 +116,7 @@ func TestUnmarshalRejectsUnsupported(t *testing.T) {
 
 	t.Run("plain RFC 4998 record without Q-Vault attribute", func(t *testing.T) {
 		r, err := Unmarshal(enc(base))
-		if err != nil || r.Seal != nil {
+		if err != nil || len(r.Stamps) != 1 || r.Stamps[0].Seal != nil {
 			t.Fatalf("got %+v, %v", r, err)
 		}
 	})

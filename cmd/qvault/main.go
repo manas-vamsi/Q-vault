@@ -25,6 +25,7 @@ const usage = `qvault - quantum-safe document sealing
   qvault verify [-pub qvault.pub] [-tsa-roots certs/] <file> <proof>
   qvault verify-chain [-pub qvault.pub] [-tsa-roots certs/] [-chain qvault.chain] [-anchors qvault.anchors]
   qvault publish [-chain qvault.chain] [-anchors qvault.anchors] [-log https://rekor.sigstore.dev]
+  qvault renew  [-key qvault.key] -tsa URL [-tsa-roots certs/] [-chain qvault.chain] <proof.ers|folder>...
 
   Lock (quantum-safe encryption):
   qvault lock-keygen [-dir .]
@@ -50,6 +51,8 @@ func main() {
 		err = verifyChain(os.Args[2:])
 	case "publish":
 		err = publish(os.Args[2:])
+	case "renew":
+		err = renewCmd(os.Args[2:])
 	case "lock-keygen":
 		err = lockKeygen(os.Args[2:])
 	case "lock":
@@ -260,6 +263,11 @@ func verify(args []string) error {
 	fmt.Printf("VALID: file is unchanged since %s (trusted timestamp by %s); quantum-safe seal is genuine\n",
 		ts.Time.Format(time.RFC3339), ts.TSA)
 	fmt.Printf("Sealed as: %s\n", pdfcheck.Clean(p.File))
+	if n := len(p.Renewals); n > 0 {
+		last := p.Stamps[n]
+		fmt.Printf("Renewed %d time(s); latest renewal %s by %s\n", n, last.Time.Format(time.RFC3339), last.TSA)
+	}
+	fmt.Printf("Renew this proof before %s (when its newest timestamp's certificate expires)\n", p.RenewBy().Format("2006-01-02"))
 	checkInChain(pub, roots, p, *chain, *anchors)
 	if v := p.Validation; v != nil {
 		fmt.Printf("PDF signatures when sealed (%s, %s): %s\n", v.Tool, v.CheckedAt, v.Short())

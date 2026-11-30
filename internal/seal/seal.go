@@ -73,13 +73,20 @@ type Options struct {
 type Meta struct {
 	File       string           `json:"file"`
 	Validation *pdfcheck.Result `json:"validation,omitempty"`
+	Renewal    int              `json:"renewal,omitempty"` // 0 = initial seal, n = n-th renewal
 }
 
 // Proof is the content of a verified evidence record.
 type Proof struct {
 	Meta
-	Seal Seal
+	Seal     Seal       // the initial seal
+	Renewals []Seal     // timestamp renewals, oldest first
+	Stamps   []tsa.Info // trusted times: initial seal, then each renewal
 }
+
+// RenewBy is when the newest timestamp's certificate expires; the proof must
+// be renewed before then.
+func (p *Proof) RenewBy() time.Time { return p.Stamps[len(p.Stamps)-1].ValidUntil }
 
 // payload is stored in the evidence record's Q-Vault attribute. Meta is kept
 // as raw JSON so its hash is computed over exactly the stored bytes. The
@@ -171,51 +178,70 @@ func SealDir(ctx context.Context, k *PrivateKey, dir, outDir string, opts Option
 		}
 		groups[i] = [][]byte{d, merkle.Sum(metas[i])}
 	}
+	var sealed []Sealed
+	err = sealBatch(ctx, k, groups, opts, func(s Seal, rhts [][][][]byte) error {
+		sealed, err = writeProofs(s, rhts, files, metas, checks, outDir)
+		return err
+	})
+	return sealed, err
+}
+
+// sealBatch timestamps and signs one batch of data object groups, records it
+// in the chain (if opts.ChainFile is set), then calls write with the result.
+func sealBatch(ctx context.Context, k *PrivateKey, groups [][][]byte, opts Options, write func(Seal, [][][][]byte) error) error {
 	if opts.ChainFile == "" {
 		s, rhts, err := SealDigests(ctx, k, groups, time.Now(), opts.TSA, 0, nil)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		return writeProofs(s, rhts, files, metas, checks, outDir)
+		return write(s, rhts)
 	}
 	ch, err := openChain(opts.ChainFile)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer ch.close()
-	// Never extend a head we didn't sign: a tampered chain file would
+	// Never extend a head this key did not sign: a tampered chain file would
 	// otherwise silently become the base for new seals.
 	if ch.last != nil {
 		if err := verifySeal(k.Public(), ch.last); err != nil {
-			return nil, fmt.Errorf("chain head (batch #%d) is not a valid seal from this key: %w", ch.last.Seq, err)
+			return fmt.Errorf("chain head (batch #%d) is not a valid seal from this key: %w", ch.last.Seq, err)
 		}
 	}
 	seq, prev := ch.next()
 	s, rhts, err := SealDigests(ctx, k, groups, time.Now(), opts.TSA, seq, prev)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	// Record the seal in the chain first: if writing proofs fails later, the
-	// chain stays intact and the next batch doesn't reuse this seq.
+	// chain stays intact and the next batch does not reuse this seq.
 	if err := ch.append(s); err != nil {
-		return nil, err
+		return err
 	}
-	return writeProofs(s, rhts, files, metas, checks, outDir)
+	return write(s, rhts)
+}
+
+// stampPayload is the Q-Vault attribute for one archive timestamp.
+func stampPayload(s Seal, meta []byte) ([]byte, error) {
+	s.TSAToken = nil // stored once, as the archive timestamp's timeStamp field
+	pl, err := json.Marshal(payload{Format: payloadFormat, Meta: meta, Seal: s})
+	if err != nil {
+		return nil, fmt.Errorf("encode seal attribute: %w", err)
+	}
+	return pl, nil
 }
 
 func writeProofs(s Seal, rhts [][][][]byte, files []string, metas [][]byte, checks map[string]*pdfcheck.Result, outDir string) ([]Sealed, error) {
 	// Batch id comes from the seal hash, so re-sealing an unchanged folder
 	// later writes new proofs instead of colliding with the old ones.
 	batch := hex.EncodeToString(s.Hash())[:16]
-	attrSeal := s
-	attrSeal.TSAToken = nil
 	sealed := make([]Sealed, len(files))
 	for i, rel := range files {
-		pl, err := json.Marshal(payload{Format: payloadFormat, Meta: metas[i], Seal: attrSeal})
+		pl, err := stampPayload(s, metas[i])
 		if err != nil {
-			return nil, fmt.Errorf("encode seal attribute: %w", err)
+			return nil, err
 		}
-		der, err := ers.Marshal(ers.Record{ReducedHashtree: rhts[i], TimeStamp: s.TSAToken, Seal: pl})
+		der, err := ers.Marshal(ers.Record{Stamps: []ers.Stamp{{ReducedHashtree: rhts[i], TimeStamp: s.TSAToken, Seal: pl}}})
 		if err != nil {
 			return nil, fmt.Errorf("encode evidence record: %w", err)
 		}
@@ -260,9 +286,10 @@ func checkPDFs(ctx context.Context, pdf PDFChecker, dir string, files []string) 
 }
 
 // VerifyFile checks a file against its RFC 4998 evidence record: the file is
-// in the record's hash tree, the timestamp covers the root and verifies
-// against tsaRoots, the metadata is the one sealed with the file, and the
-// Q-Vault seal over the root holds under pub (both signatures).
+// in the initial hash tree, each timestamp renewal covers the timestamp
+// before it, every Q-Vault seal holds under pub (both signatures), the sealed
+// metadata is intact, each timestamp was still valid when it was renewed, and
+// the newest one is valid now. The returned Info is the initial trusted time.
 func VerifyFile(pub *PublicKey, filePath, proofPath string, tsaRoots *x509.CertPool) (*Proof, *tsa.Info, error) {
 	der, err := os.ReadFile(proofPath)
 	if err != nil {
@@ -282,37 +309,105 @@ func VerifyEvidence(pub *PublicKey, d, der []byte, tsaRoots *x509.CertPool) (*Pr
 	if err != nil {
 		return nil, nil, err
 	}
-	if rec.Seal == nil {
-		return nil, nil, errors.New("evidence record has no Q-Vault seal (its standard part can be checked with any RFC 4998 tool)")
-	}
-	var pl payload
-	if err := json.Unmarshal(rec.Seal, &pl); err != nil || pl.Format != payloadFormat {
-		return nil, nil, errors.New("Q-Vault seal attribute is unreadable")
-	}
-	root, err := merkle.Root(d, rec.ReducedHashtree)
-	if err != nil {
-		return nil, nil, errors.New("file has changed since it was sealed, or the proof is for another file")
-	}
-	if first := rec.ReducedHashtree[0]; len(first) != 2 || !containsHash(first, merkle.Sum(pl.Meta)) {
-		return nil, nil, errors.New("sealed file name or PDF check was altered")
-	}
-	var meta Meta
-	if err := json.Unmarshal(pl.Meta, &meta); err != nil {
-		return nil, nil, fmt.Errorf("sealed metadata unreadable: %w", err)
-	}
-	s := pl.Seal
-	s.TSAToken = rec.TimeStamp
-	if !bytes.Equal(s.Root, root) {
-		return nil, nil, errors.New("proof does not match the sealed root")
-	}
-	if err := verifySeal(pub, &s); err != nil {
-		return nil, nil, err
-	}
-	info, err := checkTimestamp(&s, tsaRoots)
+	p, err := verifyRecord(pub, d, rec, tsaRoots, timeNow())
 	if err != nil {
 		return nil, nil, err
 	}
-	return &Proof{Meta: meta, Seal: s}, info, nil
+	return p, &p.Stamps[0], nil
+}
+
+// verifyRecord checks a whole archive timestamp chain. With d == nil it
+// checks everything except the document itself (used before renewing,
+// when only the proof is at hand).
+func verifyRecord(pub *PublicKey, d []byte, rec ers.Record, roots *x509.CertPool, now time.Time) (*Proof, error) {
+	var p Proof
+	seals := make([]Seal, len(rec.Stamps))
+	cover := d // what archive timestamp i must contain
+	for i, st := range rec.Stamps {
+		if st.Seal == nil {
+			return nil, errors.New("evidence record has no Q-Vault seal (its standard part can be checked with any RFC 4998 tool)")
+		}
+		var pl payload
+		if err := json.Unmarshal(st.Seal, &pl); err != nil || pl.Format != payloadFormat {
+			return nil, errors.New("Q-Vault seal attribute is unreadable")
+		}
+		metaHash := merkle.Sum(pl.Meta)
+		if len(st.ReducedHashtree) == 0 || len(st.ReducedHashtree[0]) != 2 || !containsHash(st.ReducedHashtree[0], metaHash) {
+			return nil, errors.New("sealed file name or PDF check was altered")
+		}
+		member := cover
+		if member == nil {
+			member = metaHash
+		}
+		root, err := merkle.Root(member, st.ReducedHashtree)
+		if err != nil {
+			if i == 0 {
+				return nil, errors.New("file has changed since it was sealed, or the proof is for another file")
+			}
+			return nil, fmt.Errorf("renewal %d does not cover the timestamp before it", i)
+		}
+		var meta Meta
+		if err := json.Unmarshal(pl.Meta, &meta); err != nil {
+			return nil, fmt.Errorf("sealed metadata unreadable: %w", err)
+		}
+		if i == 0 && meta.Renewal != 0 {
+			return nil, errors.New("evidence record starts with a renewal, not the initial seal")
+		}
+		if i > 0 && (meta.File != p.File || meta.Renewal != i) {
+			return nil, fmt.Errorf("renewal %d belongs to another proof", i)
+		}
+		if i == 0 {
+			p.Meta = meta
+		}
+		s := pl.Seal
+		s.TSAToken = st.TimeStamp
+		if !bytes.Equal(s.Root, root) {
+			return nil, errors.New("proof does not match the sealed root")
+		}
+		if err := verifySeal(pub, &s); err != nil {
+			if i > 0 {
+				return nil, fmt.Errorf("renewal %d: %w", i, err)
+			}
+			return nil, err
+		}
+		seals[i] = s
+		cover = merkle.Sum(st.TimeStamp)
+	}
+	return &p, checkStampTimes(&p, seals, roots, now)
+}
+
+// checkStampTimes enforces RFC 4998's timing rule: every timestamp must have
+// been valid when the next one was made, and the newest must be valid now.
+func checkStampTimes(p *Proof, seals []Seal, roots *x509.CertPool, now time.Time) error {
+	p.Stamps = make([]tsa.Info, len(seals))
+	for i := range seals {
+		info, err := checkTimestamp(&seals[i], roots)
+		if err != nil {
+			if i > 0 {
+				return fmt.Errorf("renewal %d: %w", i, err)
+			}
+			return err
+		}
+		p.Stamps[i] = *info
+	}
+	for i := range seals {
+		at := now
+		if i+1 < len(seals) {
+			at = p.Stamps[i+1].Time
+		} else if at.Before(p.Stamps[i].Time) {
+			at = p.Stamps[i].Time // the TSA's clock runs a little ahead of ours
+		}
+		if _, err := tsa.VerifyAt(seals[i].TSAToken, seals[i].Root, roots, at); err != nil {
+			if i+1 < len(seals) {
+				return fmt.Errorf("timestamp %d was no longer valid when it was renewed on %s (renewed too late?): %w",
+					i, at.Format(time.RFC3339), err)
+			}
+			return fmt.Errorf("the newest timestamp is no longer valid (its certificate expires %s); the proof needed renewal before then: %w",
+				p.Stamps[i].ValidUntil.Format(time.RFC3339), err)
+		}
+	}
+	p.Seal, p.Renewals = seals[0], seals[1:]
+	return nil
 }
 
 func containsHash(list [][]byte, h []byte) bool {

@@ -45,39 +45,55 @@ type attribute struct {
 	Values []asn1.RawValue `asn1:"set"`
 }
 
-// Record is the content of a Q-Vault evidence record.
-type Record struct {
+// Stamp is one Archive Timestamp: a reduced hash tree, the RFC 3161 token
+// over its root, and Q-Vault's seal attribute payload (nil if absent).
+type Stamp struct {
 	ReducedHashtree [][][]byte
 	TimeStamp       []byte // RFC 3161 TimeStampToken (CMS ContentInfo, DER)
-	Seal            []byte // Q-Vault seal attribute payload
+	Seal            []byte
+}
+
+// Record is a Q-Vault evidence record: the initial Archive Timestamp followed
+// by its timestamp renewals, i.e. one RFC 4998 ArchiveTimeStampChain.
+type Record struct {
+	Stamps []Stamp
 }
 
 // Marshal encodes r as a DER EvidenceRecord (version 1, SHA-384).
 func Marshal(r Record) ([]byte, error) {
-	if len(r.TimeStamp) == 0 {
-		return nil, errors.New("ers: a timestamp is required")
-	}
-	val, err := asn1.Marshal(r.Seal)
-	if err != nil {
-		return nil, err
+	if len(r.Stamps) == 0 {
+		return nil, errors.New("ers: at least one archive timestamp is required")
 	}
 	sha384 := pkix.AlgorithmIdentifier{Algorithm: oidSHA384}
-	er := evidenceRecord{
+	chain := make([]archiveTimeStamp, len(r.Stamps))
+	for i, st := range r.Stamps {
+		if len(st.TimeStamp) == 0 {
+			return nil, errors.New("ers: a timestamp is required")
+		}
+		ats := archiveTimeStamp{
+			DigestAlgorithm: sha384,
+			ReducedHashtree: st.ReducedHashtree,
+			TimeStamp:       asn1.RawValue{FullBytes: st.TimeStamp},
+		}
+		if st.Seal != nil {
+			val, err := asn1.Marshal(st.Seal)
+			if err != nil {
+				return nil, err
+			}
+			ats.Attributes = []attribute{{Type: asn1.RawValue{FullBytes: SealAttrOID}, Values: []asn1.RawValue{{FullBytes: val}}}}
+		}
+		chain[i] = ats
+	}
+	return asn1.Marshal(evidenceRecord{
 		Version:          1,
 		DigestAlgorithms: []pkix.AlgorithmIdentifier{sha384},
-		Sequence: [][]archiveTimeStamp{{{
-			DigestAlgorithm: sha384,
-			Attributes:      []attribute{{Type: asn1.RawValue{FullBytes: SealAttrOID}, Values: []asn1.RawValue{{FullBytes: val}}}},
-			ReducedHashtree: r.ReducedHashtree,
-			TimeStamp:       asn1.RawValue{FullBytes: r.TimeStamp},
-		}}},
-	}
-	return asn1.Marshal(er)
+		Sequence:         [][]archiveTimeStamp{chain},
+	})
 }
 
-// Unmarshal decodes a DER EvidenceRecord with a single SHA-384 Archive
-// Timestamp. A missing Q-Vault attribute leaves Seal nil.
-// ponytail: renewed records (several ArchiveTimeStamps) come with evidence renewal.
+// Unmarshal decodes a DER EvidenceRecord with one SHA-384
+// ArchiveTimeStampChain (an initial timestamp plus any timestamp renewals).
+// ponytail: hash-tree renewal (several chains) comes when SHA-384 needs replacing.
 func Unmarshal(der []byte) (Record, error) {
 	var er evidenceRecord
 	rest, err := asn1.Unmarshal(der, &er)
@@ -90,24 +106,27 @@ func Unmarshal(der []byte) (Record, error) {
 	if er.Version != 1 {
 		return Record{}, fmt.Errorf("evidence record version %d, want 1", er.Version)
 	}
-	if len(er.Sequence) != 1 || len(er.Sequence[0]) != 1 {
-		return Record{}, errors.New("evidence record has renewed archive timestamps; not supported yet")
+	if len(er.Sequence) != 1 || len(er.Sequence[0]) == 0 {
+		return Record{}, errors.New("evidence record uses hash-tree renewal or is empty; not supported yet")
 	}
-	ats := er.Sequence[0][0]
-	if a := ats.DigestAlgorithm.Algorithm; len(a) != 0 && !a.Equal(oidSHA384) {
-		return Record{}, fmt.Errorf("hash algorithm %v not supported (want SHA-384)", a)
-	}
-	r := Record{ReducedHashtree: ats.ReducedHashtree, TimeStamp: ats.TimeStamp.FullBytes}
-	for _, a := range ats.Attributes {
-		if string(a.Type.FullBytes) != string(SealAttrOID) {
-			continue
+	var r Record
+	for _, ats := range er.Sequence[0] {
+		if a := ats.DigestAlgorithm.Algorithm; len(a) != 0 && !a.Equal(oidSHA384) {
+			return Record{}, fmt.Errorf("hash algorithm %v not supported (want SHA-384)", a)
 		}
-		if len(a.Values) != 1 {
-			return Record{}, errors.New("Q-Vault attribute must have exactly one value")
+		st := Stamp{ReducedHashtree: ats.ReducedHashtree, TimeStamp: ats.TimeStamp.FullBytes}
+		for _, a := range ats.Attributes {
+			if string(a.Type.FullBytes) != string(SealAttrOID) {
+				continue
+			}
+			if len(a.Values) != 1 {
+				return Record{}, errors.New("Q-Vault attribute must have exactly one value")
+			}
+			if _, err := asn1.Unmarshal(a.Values[0].FullBytes, &st.Seal); err != nil {
+				return Record{}, fmt.Errorf("Q-Vault attribute: %w", err)
+			}
 		}
-		if _, err := asn1.Unmarshal(a.Values[0].FullBytes, &r.Seal); err != nil {
-			return Record{}, fmt.Errorf("Q-Vault attribute: %w", err)
-		}
+		r.Stamps = append(r.Stamps, st)
 	}
 	return r, nil
 }

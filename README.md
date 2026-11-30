@@ -81,6 +81,7 @@ go build -o qvault ./cmd/qvault
 ./qvault verify ./documents/deed.pdf qvault-proofs/deed.pdf.<batch>.ers
 ./qvault publish                                 # fix the chain head in the public Rekor log (only a hash is sent)
 ./qvault verify-chain                            # check that no past batch was removed or rewritten
+./qvault renew -tsa http://timestamp.digicert.com qvault-proofs   # every few years, before the date verify shows
 ```
 
 `-tsa` adds a trusted date from an RFC 3161 Time-Stamp Authority (only a hash is sent). `verify` checks it against the system trust store, or `-tsa-roots <folder>`.
@@ -128,11 +129,11 @@ QVAULT_VERIFY=1 go test -run Verif ./internal/seal/   # exhaustive chain check (
 - [x] PDF signature check before sealing (pyHanko), with the result bound into the seal
 - [ ] Online revocation checks (OCSP/CRL) and full long-term validation
 - [x] Proofs are RFC 4998 Evidence Records (`.ers`, DER): any ERS tool can check document -> timestamp; Q-Vault also checks its post-quantum seal attribute
-- [ ] Evidence renewal (RFC 4998 timestamp and hash-tree renewal)
+- [x] Evidence renewal (RFC 4998 timestamp renewal): `qvault renew` adds a fresh timestamp over the newest one, in batches, chained and sealed; `verify` checks each timestamp was valid when renewed and shows the renew-by date
+- [ ] Hash-tree renewal (RFC 4998 section 5.3), needed only if SHA-384 weakens; scheduled renewal reminders
 - [x] Trusted timestamps (RFC 3161) from any public TSA, bound under the PQC seal
 - [x] Seal chain: every batch links to the previous one (`qvault verify-chain`)
 - [x] Publish chain heads to a public append-only log (Sigstore Rekor) with offline-verifiable receipts (`qvault publish`)
-- [ ] Evidence renewal scheduler
 - [x] **Lock:** quantum-safe encryption of files and folders, and sharing without re-encryption (`qvault lock`, `unlock`, `share`)
 - [ ] Lock: remove access (needs re-encryption), author signatures, keys in HSM/KMS
 - [ ] Sealed, tamper-proof access logs
