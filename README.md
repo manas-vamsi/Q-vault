@@ -104,6 +104,24 @@ Lock gives **secrecy, not authorship**: anyone with your `lock.pub` can make a f
 
 ---
 
+## Verification
+
+Besides unit, edge-case and end-to-end tests, two promises are checked **exhaustively on the real code** (bounded verification: every case in a class, for small sizes):
+
+| Promise | What is checked | Result |
+|---|---|---|
+| A locked file opens to the original or not at all | Every truncation, every drop/reorder/repeat of chunks, every single-bit flip, for files of 1 to 4 chunks | 44,592 attacked files, none opened to anything else |
+| The chain and its public-log anchors can't be rewritten, even with the sealing key | Every sequence of up to 4 seals from genuine, thief-built and forked chains | 7,380 chains, no counterexample |
+
+Each checker is also run against a deliberately broken implementation and must find the planted bug, so a pass means something. Assumptions: the underlying primitives (AES-GCM, HPKE/ML-KEM, ML-DSA, SLH-DSA, SHA-384, the TSA and the public log) are secure.
+
+```bash
+go test ./...                                   # all tests; includes the Lock check (~10 s)
+QVAULT_VERIFY=1 go test -run Verif ./internal/seal/   # exhaustive chain check (~5 min)
+```
+
+---
+
 ## Roadmap
 
 - [x] **MVP:** `qvault keygen`, `qvault seal <folder>` and `qvault verify <file> <proof>`, with Merkle batching and hybrid SLH-DSA + ML-DSA root signatures
