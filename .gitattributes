@@ -1,0 +1,4 @@
+# Byte-exact files: never convert line endings.
+**/testdata/** -text
+*.ers binary
+*.qvlock binary
