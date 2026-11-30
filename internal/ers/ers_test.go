@@ -2,6 +2,7 @@ package ers
 
 import (
 	"bytes"
+	"crypto/x509/pkix"
 	"encoding/asn1"
 	"testing"
 )
@@ -51,4 +52,68 @@ func TestUUIDOID(t *testing.T) {
 	if got := uuidOID("128"); !bytes.Equal(got, []byte{0x06, 0x03, 0x69, 0x81, 0x00}) {
 		t.Fatalf("2.25.128 = % x", got)
 	}
+}
+
+func TestUnmarshalRejectsUnsupported(t *testing.T) {
+	token, _ := asn1.Marshal(asn1.RawValue{Tag: asn1.TagSequence, IsCompound: true, Bytes: []byte{0x05, 0x00}})
+	ats := archiveTimeStamp{
+		DigestAlgorithm: pkix.AlgorithmIdentifier{Algorithm: oidSHA384},
+		ReducedHashtree: [][][]byte{{bytes.Repeat([]byte{1}, 48)}},
+		TimeStamp:       asn1.RawValue{FullBytes: token},
+	}
+	sha256 := pkix.AlgorithmIdentifier{Algorithm: asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 1}}
+	enc := func(er evidenceRecord) []byte {
+		b, err := asn1.Marshal(er)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	base := evidenceRecord{Version: 1, DigestAlgorithms: []pkix.AlgorithmIdentifier{ats.DigestAlgorithm}, Sequence: [][]archiveTimeStamp{{ats}}}
+
+	v2 := base
+	v2.Version = 2
+	v0 := base
+	v0.Version = 0
+	renewed := base
+	renewed.Sequence = [][]archiveTimeStamp{{ats, ats}}
+	twoChains := base
+	twoChains.Sequence = [][]archiveTimeStamp{{ats}, {ats}}
+	noChains := base
+	noChains.Sequence = [][]archiveTimeStamp{}
+	other := ats
+	other.DigestAlgorithm = sha256
+	wrongHash := base
+	wrongHash.Sequence = [][]archiveTimeStamp{{other}}
+	twoValues := ats
+	twoValues.Attributes = []attribute{{Type: asn1.RawValue{FullBytes: SealAttrOID}, Values: []asn1.RawValue{{FullBytes: []byte{4, 0}}, {FullBytes: []byte{4, 0}}}}}
+	dupValues := base
+	dupValues.Sequence = [][]archiveTimeStamp{{twoValues}}
+
+	for name, er := range map[string]evidenceRecord{
+		"version 2": v2, "version 0": v0, "renewed chain": renewed, "two chains": twoChains,
+		"no chains": noChains, "SHA-256 tree": wrongHash, "attribute with two values": dupValues,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Unmarshal(enc(er)); err == nil {
+				t.Fatal("accepted")
+			}
+		})
+	}
+
+	t.Run("plain RFC 4998 record without Q-Vault attribute", func(t *testing.T) {
+		r, err := Unmarshal(enc(base))
+		if err != nil || r.Seal != nil {
+			t.Fatalf("got %+v, %v", r, err)
+		}
+	})
+	t.Run("unknown extra attribute is ignored", func(t *testing.T) {
+		extra := ats
+		extra.Attributes = []attribute{{Type: asn1.RawValue{FullBytes: []byte{0x06, 0x03, 0x2a, 0x03, 0x04}}, Values: []asn1.RawValue{{FullBytes: []byte{5, 0}}}}}
+		er := base
+		er.Sequence = [][]archiveTimeStamp{{extra}}
+		if _, err := Unmarshal(enc(er)); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"crypto/hpke"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -275,6 +277,73 @@ func TestHeaderAttacks(t *testing.T) {
 		moved := rewriteHeader(t, other, func(h *header) { h.Recipients = donor.Recipients })
 		if _, err := open(moved, alice); err == nil {
 			t.Fatal("wrapped key from another file accepted")
+		}
+	})
+}
+
+func TestLockEdgeCases(t *testing.T) {
+	alice := key(t)
+
+	t.Run("same recipient twice is refused", func(t *testing.T) {
+		err := Encrypt(&bytes.Buffer{}, bytes.NewReader([]byte("x")), []hpke.PublicKey{alice.PublicKey(), alice.PublicKey()}, "x")
+		if err == nil {
+			t.Fatal("duplicate recipient accepted")
+		}
+	})
+
+	t.Run("default 1 MiB chunks, 3.5 MiB file", func(t *testing.T) {
+		pt := make([]byte, 3<<20+1<<19)
+		rand.Read(pt)
+		var out bytes.Buffer
+		if err := Encrypt(&out, bytes.NewReader(pt), []hpke.PublicKey{alice.PublicKey()}, "big.pdf"); err != nil {
+			t.Fatal(err)
+		}
+		var got bytes.Buffer
+		if name, err := Decrypt(&got, &out, alice); err != nil || name != "big.pdf" || !bytes.Equal(got.Bytes(), pt) {
+			t.Fatalf("round trip failed: %q %v", name, err)
+		}
+	})
+
+	t.Run("unicode file name", func(t *testing.T) {
+		var out, got bytes.Buffer
+		Encrypt(&out, bytes.NewReader([]byte("x")), []hpke.PublicKey{alice.PublicKey()}, "हिंदी/वेतन पर्ची.pdf")
+		if name, err := Decrypt(&got, &out, alice); err != nil || name != "हिंदी/वेतन पर्ची.pdf" {
+			t.Fatalf("got %q, %v", name, err)
+		}
+	})
+
+	locked := lockBytes(t, bytes.Repeat([]byte("z"), 200), alice.PublicKey())
+	hdrEnd := len(magic) + 4 + int(binary.BigEndian.Uint32(locked[len(magic):]))
+	cases := map[string][]byte{
+		"header length larger than file": append(append([]byte(magic), 0, 0, 0x10, 0), locked[len(magic)+4:]...),
+		"header cut short":               locked[:hdrEnd-5],
+		"header only, no content":        locked[:hdrEnd],
+		"magic only":                     []byte(magic),
+		"empty input":                    {},
+		"wrong magic":                    append([]byte("QVLOCK9\n"), locked[len(magic):]...),
+	}
+	for name, b := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := open(b, alice); err == nil {
+				t.Fatal("accepted")
+			}
+		})
+	}
+
+	t.Run("share to a key that already has access", func(t *testing.T) {
+		if err := Share(&bytes.Buffer{}, bytes.NewReader(locked), alice, alice.PublicKey()); err == nil {
+			t.Fatal("re-sharing with the same key accepted")
+		}
+	})
+	t.Run("share a file that is not locked", func(t *testing.T) {
+		if err := Share(&bytes.Buffer{}, bytes.NewReader([]byte("plain text")), alice, key(t).PublicKey()); err == nil {
+			t.Fatal("accepted")
+		}
+	})
+	t.Run("file name too long", func(t *testing.T) {
+		err := Encrypt(&bytes.Buffer{}, bytes.NewReader(nil), []hpke.PublicKey{alice.PublicKey()}, strings.Repeat("a", maxName+1))
+		if err == nil {
+			t.Fatal("accepted")
 		}
 	})
 }

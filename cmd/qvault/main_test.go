@@ -230,3 +230,37 @@ func TestLockSwappedFilesRefused(t *testing.T) {
 		t.Fatalf("%d files opened under the wrong name", n)
 	}
 }
+
+func TestCLIEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+	ok(t, dir, "Key ID", "lock-keygen", "-dir", mkdir(t, dir, "keys"))
+	ok(t, dir, "keep secret", "keygen", "-dir", mkdir(t, dir, "sealkeys"))
+	pub, priv := filepath.Join("keys", "lock.pub"), filepath.Join("keys", "lock.key")
+	mkdir(t, dir, "empty")
+	write(t, filepath.Join(dir, "docs", "हिंदी", "वेतन पर्ची.txt"), "salary slip")
+	write(t, filepath.Join(dir, "docs", "readme.txt"), "not locked")
+
+	fails(t, dir, "no files", "lock", "-to", pub, "empty")
+	fails(t, dir, "no locked files", "unlock", "-key", priv, "empty")
+	fails(t, dir, "listed twice", "lock", "-to", pub+","+pub, "docs")
+	fails(t, dir, "", "lock", "-to", pub, "missing-folder")
+	fails(t, dir, "", "lock", "-to", filepath.Join("keys", "nope.pub"), "docs")
+	fails(t, dir, "", "unlock", "-key", filepath.Join("sealkeys", "qvault.key"), "docs") // a sealing key is not a Lock key
+	fails(t, dir, "", "share", "-key", priv, "-to", pub)                                 // no file given
+	fails(t, dir, "", "verify", "-pub", filepath.Join("sealkeys", "qvault.pub"), "docs/readme.txt")
+	fails(t, dir, "", "nosuchcommand")
+
+	t.Run("unicode names round-trip", func(t *testing.T) {
+		ok(t, dir, "Locked 2 files", "lock", "-to", pub, "-out", "locked", "docs")
+		ok(t, dir, "Opened 2 files", "unlock", "-key", priv, "-out", "opened", "locked")
+		b, err := os.ReadFile(filepath.Join(dir, "opened", "हिंदी", "वेतन पर्ची.txt"))
+		if err != nil || string(b) != "salary slip" {
+			t.Fatalf("got %q, %v", b, err)
+		}
+	})
+
+	t.Run("output folder inside the input folder is skipped", func(t *testing.T) {
+		ok(t, dir, "Locked 2 files", "lock", "-to", pub, "-out", filepath.Join("docs", "locked-inside"), "docs")
+		ok(t, dir, "Locked 2 files", "lock", "-to", pub, "-out", filepath.Join("docs", "locked-inside2"), "docs")
+	})
+}

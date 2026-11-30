@@ -51,7 +51,12 @@ func lockCmd(args []string) error {
 		pubs = append(pubs, k)
 	}
 	n := 0
+	skipped := 0
 	err := eachFile(fs.Arg(0), *out, func(src, rel string) error {
+		if strings.HasSuffix(rel, lockExt) {
+			skipped++ // already locked: never lock a locked file again
+			return nil
+		}
 		in, err := os.Open(src)
 		if err != nil {
 			return err
@@ -64,6 +69,12 @@ func lockCmd(args []string) error {
 	})
 	if err != nil {
 		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no files to lock in %s", fs.Arg(0))
+	}
+	if skipped > 0 {
+		fmt.Printf("Skipped %d already-locked %s files.\n", skipped, lockExt)
 	}
 	fmt.Printf("Locked %d files into %s. They can be opened by these key IDs:\n", n, *out)
 	for _, k := range pubs {
@@ -117,6 +128,9 @@ func unlockCmd(args []string) error {
 	})
 	if err != nil {
 		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no locked files (%s) in %s", lockExt, fs.Arg(0))
 	}
 	fmt.Printf("Opened %d files into %s\n", n, *out)
 	return nil

@@ -69,3 +69,46 @@ func TestBadInput(t *testing.T) {
 		t.Fatal("empty reduced hash tree must return h itself")
 	}
 }
+
+func TestTreeEdgeCases(t *testing.T) {
+	t.Run("group with two identical hashes", func(t *testing.T) {
+		h := Sum([]byte("same"))
+		root, rhts, err := Build([][][]byte{{h, h}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := Root(h, rhts[0]); err != nil || !bytes.Equal(got, root) {
+			t.Fatal("identical hashes in a group broke the proof")
+		}
+	})
+	t.Run("identical groups", func(t *testing.T) {
+		g := [][]byte{Sum([]byte("doc")), Sum([]byte("meta"))}
+		root, rhts, _ := Build([][][]byte{g, g, g})
+		for i := range rhts {
+			if got, err := Root(g[0], rhts[i]); err != nil || !bytes.Equal(got, root) {
+				t.Fatalf("group %d: %v", i, err)
+			}
+		}
+	})
+	t.Run("1000 groups: every proof reaches the root, proofs stay short", func(t *testing.T) {
+		gs := groups(1000)
+		root, rhts, _ := Build(gs)
+		for i, g := range gs {
+			got, err := Root(g[1], rhts[i])
+			if err != nil || !bytes.Equal(got, root) {
+				t.Fatalf("group %d: %v", i, err)
+			}
+			if len(rhts[i]) > 12 { // 1 group list + about log2(1000) levels
+				t.Fatalf("group %d: proof has %d lists", i, len(rhts[i]))
+			}
+		}
+	})
+	t.Run("proof for one tree does not fit another", func(t *testing.T) {
+		a, ra, _ := Build(groups(5))
+		b, _, _ := Build(groups(6))
+		got, _ := Root(groups(5)[2][0], ra[2])
+		if !bytes.Equal(got, a) || bytes.Equal(got, b) {
+			t.Fatal("proof matched the wrong tree")
+		}
+	})
+}

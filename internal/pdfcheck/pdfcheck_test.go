@@ -152,3 +152,36 @@ func TestCappedOutput(t *testing.T) {
 		t.Fatal("write beyond the cap accepted")
 	}
 }
+
+func TestPDFEdgeCases(t *testing.T) {
+	py := python(t)
+	dir := t.TempDir()
+	if out, err := exec.Command(py, filepath.Join("testdata", "make_signed_pdf.py"), dir).CombinedOutput(); err != nil {
+		t.Fatalf("make fixture: %v\n%s", err, out)
+	}
+	trust := filepath.Join(dir, "trust")
+	os.Mkdir(trust, 0o755)
+	os.Rename(filepath.Join(dir, "ca.pem"), filepath.Join(trust, "ca.pem"))
+	p := func(n string) string { return filepath.Join(dir, n) }
+	res, err := Checker{Python: py, TrustDir: trust}.Check(context.Background(),
+		[]string{p("unsigned.pdf"), p("twice.pdf"), p("fake.pdf")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if r := res[p("unsigned.pdf")]; r.Error != "" || len(r.Signatures) != 0 || r.Short() != "no signatures" {
+		t.Fatalf("unsigned: %+v", r)
+	}
+	r := res[p("twice.pdf")]
+	if len(r.Signatures) != 2 {
+		t.Fatalf("signed twice: want 2 signatures, got %+v", r)
+	}
+	for _, s := range r.Signatures {
+		if !s.Intact || !s.Valid || !s.Trusted {
+			t.Fatalf("signed twice: signature %s not valid: %+v", s.Field, s)
+		}
+	}
+	if r := res[p("fake.pdf")]; r.Error == "" {
+		t.Fatalf("fake PDF must report an error, got %+v", r)
+	}
+}

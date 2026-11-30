@@ -85,10 +85,16 @@ def main(out_dir: Path) -> None:
     w = IncrementalPdfFileWriter(BytesIO(minimal_pdf()))
     signed = signers.sign_pdf(w, signers.PdfSignatureMetadata(field_name="Sig1"), signer=signer).getvalue()
 
+    w2 = IncrementalPdfFileWriter(BytesIO(signed))
+    twice = signers.sign_pdf(w2, signers.PdfSignatureMetadata(field_name="Sig2"), signer=signer).getvalue()
+
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "ca.pem").write_bytes(ca.public_bytes(serialization.Encoding.PEM))
     (out_dir / "signed.pdf").write_bytes(signed)
     (out_dir / "tampered.pdf").write_bytes(signed.replace(TEXT, b"Q-Vault test deeD", 1))
+    (out_dir / "unsigned.pdf").write_bytes(minimal_pdf())
+    (out_dir / "twice.pdf").write_bytes(twice)
+    (out_dir / "fake.pdf").write_bytes(b"this is not really a PDF")
 
 
 if __name__ == "__main__":

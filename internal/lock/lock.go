@@ -102,7 +102,13 @@ func encrypt(w io.Writer, r io.Reader, to []hpke.PublicKey, name string, chunkSi
 	rand.Read(fileID)
 	h := header{Fixed: fixed{Format: format, Suite: suiteName, FileID: fileID, ChunkSize: chunkSize, Name: name, Commit: commitment(dek, fileID)}}
 	ad := associatedData(&h.Fixed)
+	seen := map[string]bool{}
 	for _, pub := range to {
+		if id := KeyID(pub); seen[id] {
+			return fmt.Errorf("lock: recipient %s listed twice", id)
+		} else {
+			seen[id] = true
+		}
 		rc, err := wrap(dek, pub, ad)
 		if err != nil {
 			return err
