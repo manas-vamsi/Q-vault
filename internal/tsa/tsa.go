@@ -185,6 +185,22 @@ func checkImprint(ts *timestamp.Timestamp, digest []byte) error {
 	return nil
 }
 
+// ParseRoots builds a root pool from PEM or DER certificate bytes.
+func ParseRoots(b []byte) (*x509.CertPool, error) {
+	certs, err := parseCerts(b)
+	if err != nil {
+		return nil, err
+	}
+	if len(certs) == 0 {
+		return nil, errors.New("no certificates found")
+	}
+	pool := x509.NewCertPool()
+	for _, c := range certs {
+		pool.AddCert(c)
+	}
+	return pool, nil
+}
+
 // LoadRoots reads trusted TSA root certificates (.pem/.cer/.crt/.der) from
 // dir. An empty dir means the operating system's trust store.
 func LoadRoots(dir string) (*x509.CertPool, error) {

@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Q-Vault Verifier</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --text: #16191f; --muted: #5b6472; --line: #d9dde3;
+    --accent: #2f5bd3; --ok-bg: #e7f6ec; --ok: #136c34; --bad-bg: #fdeceb; --bad: #a3231a;
+    --focus: #2f5bd3;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1216; --card: #171b21; --text: #e8ebf0; --muted: #9aa3b2; --line: #2a313b;
+      --accent: #7c9cff; --ok-bg: #0f2a1a; --ok: #6fd69a; --bad-bg: #2e1512; --bad: #ff8f84;
+      --focus: #7c9cff;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 640px; margin: 0 auto; padding: 40px 16px 64px; }
+  h1 { font-size: 1.6rem; margin: 0 0 4px; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); margin: 0 0 28px; }
+  .drop {
+    display: flex; align-items: center; gap: 14px; position: relative;
+    background: var(--card); border: 1.5px dashed var(--line); border-radius: 12px;
+    padding: 16px 18px; margin-bottom: 12px; cursor: pointer; transition: border-color .15s, background .15s;
+  }
+  .drop:hover, .drop.over { border-color: var(--accent); }
+  .drop:focus-within { outline: 2px solid var(--focus); outline-offset: 2px; }
+  .drop.has { border-style: solid; }
+  .drop input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+  .num {
+    flex: none; width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center;
+    background: var(--bg); border: 1px solid var(--line); font-weight: 600; font-size: .9rem;
+  }
+  .drop.has .num { background: var(--accent); border-color: var(--accent); color: var(--card); }
+  .label { font-weight: 600; }
+  .hint { color: var(--muted); font-size: .9rem; overflow-wrap: anywhere; }
+  button {
+    width: 100%; margin-top: 8px; padding: 14px; border: 0; border-radius: 10px;
+    background: var(--accent); color: #fff; font: inherit; font-weight: 600; cursor: pointer;
+  }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+  #result { margin-top: 24px; }
+  .res { border-radius: 12px; padding: 20px 22px; }
+  .res.ok { background: var(--ok-bg); color: var(--ok); }
+  .res.bad { background: var(--bad-bg); color: var(--bad); }
+  .res h2 { margin: 0 0 8px; font-size: 1.35rem; }
+  .res p { margin: 4px 0; color: var(--text); }
+  .res dl { margin: 12px 0 0; display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; color: var(--text); }
+  .res dt { color: var(--muted); }
+  .res dd { margin: 0; overflow-wrap: anywhere; }
+  .warn { margin-top: 12px; font-size: .9rem; color: var(--muted); }
+  footer { margin-top: 36px; color: var(--muted); font-size: .85rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Q-Vault Verifier</h1>
+  <p class="sub">Check that a document is genuine and unchanged since it was sealed. Your files never leave this device.</p>
+
+  <label class="drop" id="z-doc">
+    <span class="num" aria-hidden="true">1</span>
+    <span><span class="label">Document</span><br><span class="hint" data-empty="The file you want to check (PDF, scan, any file)">The file you want to check (PDF, scan, any file)</span></span>
+    <input type="file" id="f-doc" aria-label="Document to check">
+  </label>
+  <label class="drop" id="z-ev">
+    <span class="num" aria-hidden="true">2</span>
+    <span><span class="label">Proof file</span><br><span class="hint" data-empty="The matching .ers file (RFC 4998 evidence record)">The matching .ers file (RFC 4998 evidence record)</span></span>
+    <input type="file" id="f-ev" accept=".ers" aria-label="Q-Vault proof file">
+  </label>
+  <label class="drop" id="z-pub">
+    <span class="num" aria-hidden="true">3</span>
+    <span><span class="label">Sealer's public key</span><br><span class="hint" data-empty="qvault.pub, from the organisation that sealed it">qvault.pub, from the organisation that sealed it</span></span>
+    <input type="file" id="f-pub" accept=".pub,.json" aria-label="Sealer's public key">
+  </label>
+  <label class="drop" id="z-roots">
+    <span class="num" aria-hidden="true">4</span>
+    <span><span class="label">Timestamp authority root (optional)</span><br><span class="hint" data-empty="Only if the sealer used a timestamp service other than DigiCert (.pem)">Only if the sealer used a timestamp service other than DigiCert (.pem)</span></span>
+    <input type="file" id="f-roots" accept=".pem,.crt,.cer" aria-label="Timestamp authority root certificate (optional)">
+  </label>
+
+  <button id="go" disabled>Loading verifier…</button>
+  <div id="result" aria-live="polite"></div>
+
+  <footer>Standard RFC 4998 evidence records with an RFC 3161 trusted timestamp, sealed with ML-DSA (FIPS 204) and SLH-DSA (FIPS 205). Works offline, no account needed.</footer>
+</main>
+
+<script>/*WASM_EXEC_JS*/</script>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const inputs = [["z-doc", "f-doc"], ["z-ev", "f-ev"], ["z-pub", "f-pub"], ["z-roots", "f-roots"]];
+  const required = inputs.slice(0, 3);
+  const btn = $("go"), out = $("result");
+  let ready = false;
+
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const file = (id) => $(id).files[0];
+  const allChosen = () => required.every(([, f]) => file(f));
+  const refresh = () => {
+    btn.disabled = !(ready && allChosen());
+    btn.textContent = ready ? "Verify" : "Loading verifier…";
+  };
+
+  for (const [zone, id] of inputs) {
+    const z = $(zone), inp = $(id), hint = z.querySelector(".hint");
+    const show = () => {
+      const f = file(id);
+      z.classList.toggle("has", !!f);
+      hint.textContent = f ? f.name : hint.dataset.empty;
+      out.innerHTML = "";
+      refresh();
+    };
+    inp.addEventListener("change", show);
+    z.addEventListener("dragover", (e) => { e.preventDefault(); z.classList.add("over"); });
+    z.addEventListener("dragleave", () => z.classList.remove("over"));
+    z.addEventListener("drop", (e) => {
+      e.preventDefault(); z.classList.remove("over");
+      if (e.dataTransfer.files.length) { inp.files = e.dataTransfer.files; show(); }
+    });
+  }
+
+  function render(r, docName) {
+    if (!r.ok) {
+      out.innerHTML = `<div class="res bad"><h2>✗ Not valid</h2>
+        <p>${esc(r.error)}</p>
+        <p class="warn">Do not rely on this document. It was changed after sealing, the proof belongs to a different file, or the proof was not made with this public key.</p></div>`;
+      return;
+    }
+    const sealedName = r.document.split("/").pop();
+    const renamed = sealedName !== docName
+      ? `<p class="warn">Note: this file was sealed under the name “${esc(r.document)}”. The content matches exactly; only the name differs.</p>` : "";
+    out.innerHTML = `<div class="res ok"><h2>✓ Valid</h2>
+      <p>This document is exactly the one that was sealed. Not a single byte has changed.</p>
+      <dl>
+        <dt>Sealed on</dt><dd>${esc(new Date(r.sealedAt).toLocaleString())}</dd>
+        <dt>Date vouched by</dt><dd>${esc(r.tsa)}</dd>
+        <dt>Signatures</dt><dd>ML-DSA-87 + SLH-DSA (both checked)</dd>
+        <dt>Batch</dt><dd>#${esc(r.batch)}</dd>
+        ${r.pdf ? `<dt>PDF signatures when sealed</dt><dd>${esc(r.pdf)}</dd>` : ""}
+      </dl>
+      ${renamed}
+      <p class="warn">Make sure the public key really came from the organisation that sealed this document; the result is only as trustworthy as that key. This page does not check the sealer's batch chain or public-log receipts; use <code>qvault verify -chain</code> for that.</p></div>`;
+  }
+
+  btn.addEventListener("click", async () => {
+    btn.disabled = true; btn.textContent = "Verifying…";
+    try {
+      const doc = file("f-doc"), roots = file("f-roots");
+      const [bytes, ev, pub, rootsText] = await Promise.all([
+        doc.arrayBuffer(), file("f-ev").arrayBuffer(), file("f-pub").text(), roots ? roots.text() : "",
+      ]);
+      render(qvaultVerify(new Uint8Array(bytes), new Uint8Array(ev), pub, rootsText), doc.name);
+    } catch (e) {
+      render({ ok: false, error: "Could not read the files: " + e.message });
+    }
+    refresh();
+  });
+
+  (async () => {
+    try {
+      const bin = Uint8Array.from(atob("__WASM_GZ_B64__"), (c) => c.charCodeAt(0));
+      const wasm = await new Response(new Blob([bin]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+      const go = new Go();
+      const { instance } = await WebAssembly.instantiate(wasm, go.importObject);
+      go.run(instance);
+      ready = true;
+    } catch (e) {
+      out.innerHTML = `<div class="res bad"><h2>Verifier failed to load</h2><p>${esc(e.message)}. Please use a recent Chrome, Edge, Firefox or Safari.</p></div>`;
+    }
+    refresh();
+  })();
+})();
+</script>
+</body>
+</html>

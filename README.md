@@ -61,7 +61,7 @@ One post-quantum signature covers a whole batch. So large PQC signatures add alm
 | Core engine, CLI, agent, verifier | **Go** (1.24+) |
 | Cryptography | Go standard library (`crypto/mlkem`, SHA-384, X25519, AES-GCM, X.509) + [Cloudflare CIRCL](https://github.com/cloudflare/circl) (ML-DSA, SLH-DSA) |
 | PDF signature validation | **Python + [pyHanko](https://github.com/MatthiasValvekens/pyHanko)**, as an internal helper |
-| Browser verifier *(planned)* | Go compiled to WebAssembly |
+| Browser verifier | Go compiled to WebAssembly, one offline HTML page |
 | Dashboard *(planned)* | TypeScript + React |
 | Storage and packaging | PostgreSQL, Docker |
 
@@ -87,6 +87,8 @@ go build -o qvault ./cmd/qvault
 
 The PDF helper runs Python in isolated mode (`-I`), so install pyHanko in a virtual environment as shown, not with `pip --user`.
 
+**Browser verifier:** `go run ./cmd/mkverifier` builds `dist/qvault-verifier.html`, a single page that checks a document, its `.ers` proof and the sealer's `qvault.pub` offline in any modern browser. It trusts DigiCert's timestamp root by default; other timestamp roots can be added on the page.
+
 `-trust` points to a folder of root certificates (for example CCA India roots). Without it, PDF signatures are still checked for integrity but reported as not trusted. Use `-no-pdf-check` to skip PDF checks.
 
 ---
@@ -105,7 +107,8 @@ The PDF helper runs Python in isolated mode (`-I`), so install pyHanko in a virt
 - [ ] **Lock:** encrypted folders and quantum-safe sharing (ML-KEM + X25519)
 - [ ] Sealed, tamper-proof access logs
 - [ ] Connectors (Google Drive, Microsoft 365, Zoho, and others)
-- [ ] Web dashboard and browser verifier
+- [x] Offline browser verifier: one self-contained HTML page (Go compiled to WebAssembly), nothing uploaded
+- [ ] Web dashboard
 - [ ] HSM / KMS integration (on-premise and cloud)
 - [ ] External cryptographic audit
 

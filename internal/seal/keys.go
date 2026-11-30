@@ -114,7 +114,20 @@ func LoadPrivateKey(path string) (*PrivateKey, error) {
 
 // LoadPublicKey reads a public key written by WriteKeyPair.
 func LoadPublicKey(path string) (*PublicKey, error) {
-	kf, id, err := readKeyFile(path, pubFormat)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read key %s: %w", path, err)
+	}
+	k, err := ParsePublicKey(b)
+	if err != nil {
+		return nil, fmt.Errorf("key %s: %w", path, err)
+	}
+	return k, nil
+}
+
+// ParsePublicKey decodes the contents of a qvault.pub file.
+func ParsePublicKey(b []byte) (*PublicKey, error) {
+	kf, id, err := parseKeyFile(b, pubFormat)
 	if err != nil {
 		return nil, err
 	}
@@ -130,20 +143,28 @@ func LoadPublicKey(path string) (*PublicKey, error) {
 }
 
 func readKeyFile(path, format string) (keyFile, slhdsa.ID, error) {
-	var kf keyFile
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return kf, 0, fmt.Errorf("read key %s: %w", path, err)
+		return keyFile{}, 0, fmt.Errorf("read key %s: %w", path, err)
 	}
+	kf, id, err := parseKeyFile(b, format)
+	if err != nil {
+		return kf, 0, fmt.Errorf("key %s: %w", path, err)
+	}
+	return kf, id, nil
+}
+
+func parseKeyFile(b []byte, format string) (keyFile, slhdsa.ID, error) {
+	var kf keyFile
 	if err := json.Unmarshal(b, &kf); err != nil {
-		return kf, 0, fmt.Errorf("parse key %s: %w", path, err)
+		return kf, 0, fmt.Errorf("not a Q-Vault key file: %w", err)
 	}
 	if kf.Format != format {
-		return kf, 0, fmt.Errorf("key %s: format %q, want %q", path, kf.Format, format)
+		return kf, 0, fmt.Errorf("key format %q, want %q", kf.Format, format)
 	}
 	id, err := slhdsa.IDByName(kf.SLHParam)
 	if err != nil {
-		return kf, 0, fmt.Errorf("key %s: %w", path, err)
+		return kf, 0, err
 	}
 	return kf, id, nil
 }

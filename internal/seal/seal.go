@@ -268,6 +268,16 @@ func VerifyFile(pub *PublicKey, filePath, proofPath string, tsaRoots *x509.CertP
 	if err != nil {
 		return nil, nil, fmt.Errorf("read proof: %w", err)
 	}
+	d, err := hashFile(filePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	return VerifyEvidence(pub, d, der, tsaRoots)
+}
+
+// VerifyEvidence is VerifyFile for a document's SHA-384 (d) and the proof's
+// bytes, for callers without a file system (e.g. the browser verifier).
+func VerifyEvidence(pub *PublicKey, d, der []byte, tsaRoots *x509.CertPool) (*Proof, *tsa.Info, error) {
 	rec, err := ers.Unmarshal(der)
 	if err != nil {
 		return nil, nil, err
@@ -278,10 +288,6 @@ func VerifyFile(pub *PublicKey, filePath, proofPath string, tsaRoots *x509.CertP
 	var pl payload
 	if err := json.Unmarshal(rec.Seal, &pl); err != nil || pl.Format != payloadFormat {
 		return nil, nil, errors.New("Q-Vault seal attribute is unreadable")
-	}
-	d, err := hashFile(filePath)
-	if err != nil {
-		return nil, nil, err
 	}
 	root, err := merkle.Root(d, rec.ReducedHashtree)
 	if err != nil {
