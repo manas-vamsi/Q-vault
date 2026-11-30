@@ -29,7 +29,7 @@ func key(t *testing.T) hpke.PrivateKey {
 func lockBytes(t *testing.T, pt []byte, to ...hpke.PublicKey) []byte {
 	t.Helper()
 	var out bytes.Buffer
-	if err := encrypt(&out, bytes.NewReader(pt), to, "payroll/doc.txt", testChunk); err != nil {
+	if err := encrypt(&out, bytes.NewReader(pt), to, "payroll/doc.txt", testChunk, nil); err != nil {
 		t.Fatal(err)
 	}
 	return out.Bytes()
@@ -37,7 +37,7 @@ func lockBytes(t *testing.T, pt []byte, to ...hpke.PublicKey) []byte {
 
 func open(locked []byte, k hpke.PrivateKey) ([]byte, error) {
 	var out bytes.Buffer
-	_, err := Decrypt(&out, bytes.NewReader(locked), k)
+	_, err := Decrypt(&out, bytes.NewReader(locked), k, nil)
 	return out.Bytes(), err
 }
 
@@ -143,10 +143,10 @@ func TestKeyFiles(t *testing.T) {
 func TestBadKeysAndInputs(t *testing.T) {
 	alice := key(t)
 	xwing, _ := hpke.MLKEM768X25519().GenerateKey()
-	if err := Encrypt(&bytes.Buffer{}, bytes.NewReader([]byte("x")), []hpke.PublicKey{xwing.PublicKey()}, "x"); err == nil {
+	if err := Encrypt(&bytes.Buffer{}, bytes.NewReader([]byte("x")), []hpke.PublicKey{xwing.PublicKey()}, "x", nil); err == nil {
 		t.Fatal("key of another KEM type accepted")
 	}
-	if err := Encrypt(&bytes.Buffer{}, bytes.NewReader([]byte("x")), nil, "x"); err == nil {
+	if err := Encrypt(&bytes.Buffer{}, bytes.NewReader([]byte("x")), nil, "x", nil); err == nil {
 		t.Fatal("no recipients accepted")
 	}
 	if _, err := Recipients(bytes.NewReader([]byte("not locked"))); err == nil {
@@ -202,7 +202,7 @@ func (f *failingReader) Read(p []byte) (int, error) {
 func TestReadErrorIsNotTreatedAsEnd(t *testing.T) {
 	alice := key(t)
 	for _, n := range []int{0, testChunk, 2 * testChunk, testChunk + 5} {
-		err := encrypt(&bytes.Buffer{}, &failingReader{n: n}, []hpke.PublicKey{alice.PublicKey()}, "x", testChunk)
+		err := encrypt(&bytes.Buffer{}, &failingReader{n: n}, []hpke.PublicKey{alice.PublicKey()}, "x", testChunk, nil)
 		if err == nil {
 			t.Fatalf("read error after %d bytes produced a 'valid' shorter file", n)
 		}
@@ -234,9 +234,9 @@ func TestHeaderAttacks(t *testing.T) {
 
 	t.Run("name is bound and returned", func(t *testing.T) {
 		var out bytes.Buffer
-		name, err := Decrypt(&out, bytes.NewReader(locked), alice)
-		if err != nil || name != "payroll/doc.txt" {
-			t.Fatalf("name = %q, %v", name, err)
+		op, err := Decrypt(&out, bytes.NewReader(locked), alice, nil)
+		if err != nil || op.Name != "payroll/doc.txt" {
+			t.Fatalf("name = %q, %v", op.Name, err)
 		}
 		renamed := rewriteHeader(t, locked, func(h *header) { h.Fixed.Name = "payroll/nda.txt" })
 		if _, err := open(renamed, alice); err == nil {
@@ -285,7 +285,7 @@ func TestLockEdgeCases(t *testing.T) {
 	alice := key(t)
 
 	t.Run("same recipient twice is refused", func(t *testing.T) {
-		err := Encrypt(&bytes.Buffer{}, bytes.NewReader([]byte("x")), []hpke.PublicKey{alice.PublicKey(), alice.PublicKey()}, "x")
+		err := Encrypt(&bytes.Buffer{}, bytes.NewReader([]byte("x")), []hpke.PublicKey{alice.PublicKey(), alice.PublicKey()}, "x", nil)
 		if err == nil {
 			t.Fatal("duplicate recipient accepted")
 		}
@@ -295,20 +295,20 @@ func TestLockEdgeCases(t *testing.T) {
 		pt := make([]byte, 3<<20+1<<19)
 		rand.Read(pt)
 		var out bytes.Buffer
-		if err := Encrypt(&out, bytes.NewReader(pt), []hpke.PublicKey{alice.PublicKey()}, "big.pdf"); err != nil {
+		if err := Encrypt(&out, bytes.NewReader(pt), []hpke.PublicKey{alice.PublicKey()}, "big.pdf", nil); err != nil {
 			t.Fatal(err)
 		}
 		var got bytes.Buffer
-		if name, err := Decrypt(&got, &out, alice); err != nil || name != "big.pdf" || !bytes.Equal(got.Bytes(), pt) {
-			t.Fatalf("round trip failed: %q %v", name, err)
+		if op, err := Decrypt(&got, &out, alice, nil); err != nil || op.Name != "big.pdf" || !bytes.Equal(got.Bytes(), pt) {
+			t.Fatalf("round trip failed: %q %v", op.Name, err)
 		}
 	})
 
 	t.Run("unicode file name", func(t *testing.T) {
 		var out, got bytes.Buffer
-		Encrypt(&out, bytes.NewReader([]byte("x")), []hpke.PublicKey{alice.PublicKey()}, "हिंदी/वेतन पर्ची.pdf")
-		if name, err := Decrypt(&got, &out, alice); err != nil || name != "हिंदी/वेतन पर्ची.pdf" {
-			t.Fatalf("got %q, %v", name, err)
+		Encrypt(&out, bytes.NewReader([]byte("x")), []hpke.PublicKey{alice.PublicKey()}, "हिंदी/वेतन पर्ची.pdf", nil)
+		if op, err := Decrypt(&got, &out, alice, nil); err != nil || op.Name != "हिंदी/वेतन पर्ची.pdf" {
+			t.Fatalf("got %q, %v", op.Name, err)
 		}
 	})
 
@@ -341,7 +341,7 @@ func TestLockEdgeCases(t *testing.T) {
 		}
 	})
 	t.Run("file name too long", func(t *testing.T) {
-		err := Encrypt(&bytes.Buffer{}, bytes.NewReader(nil), []hpke.PublicKey{alice.PublicKey()}, strings.Repeat("a", maxName+1))
+		err := Encrypt(&bytes.Buffer{}, bytes.NewReader(nil), []hpke.PublicKey{alice.PublicKey()}, strings.Repeat("a", maxName+1), nil)
 		if err == nil {
 			t.Fatal("accepted")
 		}

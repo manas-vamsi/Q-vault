@@ -296,3 +296,96 @@ func TestRenewFlow(t *testing.T) {
 		fails(t, dir, "INVALID", append([]string{"verify", "-pub", pub}, append(roots, filepath.Join("docs", "offer.txt"), proofOf(t, dir, "offer.txt"))...)...)
 	})
 }
+
+func TestSignAndRevokeFlow(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "hr", "ravi.txt"), "Ravi Kumar | salary 85,000")
+	for _, who := range []string{"hr", "auditor", "outsider"} {
+		ok(t, dir, "Key ID", "lock-keygen", "-dir", mkdir(t, dir, filepath.Join("keys", who)))
+	}
+	ok(t, dir, "keep secret", "keygen", "-dir", mkdir(t, dir, "hrseal"))
+	ok(t, dir, "keep secret", "keygen", "-dir", mkdir(t, dir, "fakeseal"))
+	k := func(who, f string) string { return filepath.Join("keys", who, f) }
+	sealKey, sealPub := filepath.Join("hrseal", "qvault.key"), filepath.Join("hrseal", "qvault.pub")
+	locked := filepath.Join("qvault-locked", "ravi.txt.qvlock")
+
+	ok(t, dir, "Signed as author key", "lock", "-to", k("hr", "lock.pub"), "-sign", sealKey, "hr")
+	ok(t, dir, "(verified)", "unlock", "-key", k("hr", "lock.key"), "-author", sealPub, "-out", "o1", locked)
+	ok(t, dir, "NOT checked", "unlock", "-key", k("hr", "lock.key"), "-out", "o2", locked)
+	fails(t, dir, "different author", "unlock", "-key", k("hr", "lock.key"), "-author", filepath.Join("fakeseal", "qvault.pub"), "-out", "o3", locked)
+
+	ok(t, dir, "Shared", "share", "-key", k("hr", "lock.key"), "-to", k("auditor", "lock.pub"), locked)
+	ok(t, dir, "(verified)", "unlock", "-key", k("auditor", "lock.key"), "-author", sealPub, "-out", "o4", locked)
+
+	// A signed file is never silently made unsigned.
+	fails(t, dir, "pass -drop-signature", "revoke", "-key", k("hr", "lock.key"), "-keep", k("hr", "lock.pub"), locked)
+	ok(t, dir, "Opened 1 files", "unlock", "-key", k("auditor", "lock.key"), "-out", "o5", locked) // failed revoke changed nothing
+	ok(t, dir, "Access removed for 1 key ID", "revoke", "-key", k("hr", "lock.key"), "-keep", k("hr", "lock.pub"), "-drop-signature", locked)
+	fails(t, dir, "not shared with your key", "unlock", "-key", k("auditor", "lock.key"), "-out", "o6", locked)
+	ok(t, dir, "Opened 1 files", "unlock", "-key", k("hr", "lock.key"), "-out", "o7", locked)
+	if b, _ := os.ReadFile(filepath.Join(dir, "o7", "ravi.txt")); string(b) != "Ravi Kumar | salary 85,000" {
+		t.Fatalf("content changed by revoke: %q", b)
+	}
+
+	// Re-signing needs a verified original: this one is now unsigned.
+	fails(t, dir, "pass -trust-content", "revoke", "-key", k("hr", "lock.key"), "-keep", k("hr", "lock.pub"), "-sign", sealKey, locked)
+	ok(t, dir, "Re-encrypted 1 file(s)", "revoke", "-key", k("hr", "lock.key"), "-keep", k("hr", "lock.pub"), "-sign", sealKey, "-trust-content", locked)
+	ok(t, dir, "(verified)", "unlock", "-key", k("hr", "lock.key"), "-author", sealPub, "-out", "o8", locked)
+	ok(t, dir, "Re-encrypted 1 file(s)", "revoke", "-key", k("hr", "lock.key"), "-keep", k("hr", "lock.pub"), "-sign", sealKey, locked)
+
+	// Removing yourself needs -force.
+	fails(t, dir, "your own key is not in -keep", "revoke", "-key", k("hr", "lock.key"), "-keep", k("auditor", "lock.pub"), "-sign", sealKey, locked)
+	ok(t, dir, "Opened 1 files", "unlock", "-key", k("hr", "lock.key"), "-out", "o9", locked)
+	out := ok(t, dir, "Re-encrypted 1 file(s)", "revoke", "-key", k("hr", "lock.key"), "-keep", k("auditor", "lock.pub"), "-sign", sealKey, "-force", locked)
+	if !strings.Contains(out, "you can no longer open these files") {
+		t.Fatalf("missing self-removal warning:\n%s", out)
+	}
+	fails(t, dir, "revoke needs -keep", "revoke", "-key", k("auditor", "lock.key"), locked)
+	fails(t, dir, "not shared with your key", "revoke", "-key", k("outsider", "lock.key"), "-keep", k("outsider", "lock.pub"), locked)
+}
+
+// TestRevokeRefusesToLaunderContent: an auditor about to lose access swaps
+// in their own content; HR's revoke -sign must refuse instead of re-signing
+// it under HR's name, and leave the file unchanged.
+func TestRevokeRefusesToLaunderContent(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "hr", "ravi.txt"), "salary 85,000")
+	write(t, filepath.Join(dir, "evil", "ravi.txt"), "salary 9,99,999")
+	for _, who := range []string{"hr", "auditor"} {
+		ok(t, dir, "Key ID", "lock-keygen", "-dir", mkdir(t, dir, filepath.Join("keys", who)))
+	}
+	ok(t, dir, "keep secret", "keygen", "-dir", mkdir(t, dir, "hrseal"))
+	k := func(who, f string) string { return filepath.Join("keys", who, f) }
+	sealKey := filepath.Join("hrseal", "qvault.key")
+	ok(t, dir, "Signed as author key", "lock", "-to", k("hr", "lock.pub")+","+k("auditor", "lock.pub"), "-sign", sealKey, "-out", "locked", "hr")
+	ok(t, dir, "Locked 1 files", "lock", "-to", k("hr", "lock.pub")+","+k("auditor", "lock.pub"), "-out", "forged", "evil")
+	forged, _ := os.ReadFile(filepath.Join(dir, "forged", "ravi.txt.qvlock"))
+	target := filepath.Join(dir, "locked", "ravi.txt.qvlock")
+	os.WriteFile(target, forged, 0o644) // the swap
+
+	fails(t, dir, "pass -trust-content", "revoke", "-key", k("hr", "lock.key"), "-keep", k("hr", "lock.pub"), "-sign", sealKey, filepath.Join("locked", "ravi.txt.qvlock"))
+	if after, _ := os.ReadFile(target); string(after) != string(forged) {
+		t.Fatal("a refused revoke changed the file")
+	}
+}
+
+func TestRevokeFolderReportsFailures(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "hr", "a.txt"), "a")
+	write(t, filepath.Join(dir, "hr", "b.txt"), "b")
+	for _, who := range []string{"hr", "auditor"} {
+		ok(t, dir, "Key ID", "lock-keygen", "-dir", mkdir(t, dir, filepath.Join("keys", who)))
+	}
+	k := func(who, f string) string { return filepath.Join("keys", who, f) }
+	ok(t, dir, "Locked 2 files", "lock", "-to", k("hr", "lock.pub")+","+k("auditor", "lock.pub"), "-out", "locked", "hr")
+	bad := filepath.Join(dir, "locked", "b.txt.qvlock")
+	b, _ := os.ReadFile(bad)
+	b[len(b)-2] ^= 1
+	os.WriteFile(bad, b, 0o644)
+
+	out, code := run(t, dir, "revoke", "-key", k("hr", "lock.key"), "-keep", k("hr", "lock.pub"), "locked")
+	if code == 0 || !strings.Contains(out, "Re-encrypted 1 file(s)") || !strings.Contains(out, "NOT revoked (1)") || !strings.Contains(out, "b.txt.qvlock") {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	fails(t, dir, "not shared with your key", "unlock", "-key", k("auditor", "lock.key"), "-out", "x", filepath.Join("locked", "a.txt.qvlock"))
+}

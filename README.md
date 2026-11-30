@@ -92,12 +92,15 @@ The PDF helper runs Python in isolated mode (`-I`), so install pyHanko in a virt
 
 ```bash
 ./qvault lock-keygen -dir keys                      # lock.key (secret) + lock.pub (share it)
-./qvault lock -to keys/lock.pub ./hr-records         # writes qvault-locked/...qvlock; originals untouched
+./qvault lock -to keys/lock.pub -sign qvault.key ./hr-records   # writes qvault-locked/...qvlock, signed as author
 ./qvault share -key keys/lock.key -to auditor.pub qvault-locked/payroll/ravi.txt.qvlock
-./qvault unlock -key keys/lock.key qvault-locked     # writes qvault-unlocked/
+./qvault unlock -key keys/lock.key -author hr-qvault.pub qvault-locked   # opens and checks who locked them
+./qvault revoke -key keys/lock.key -keep keys/lock.pub qvault-locked/payroll/ravi.txt.qvlock   # everyone else loses access
 ```
 
-Lock gives **secrecy, not authorship**: anyone with your `lock.pub` can make a file you can open, and anyone you share a file with holds its key. Use Seal to prove who produced a document and when. Check key IDs with people out of band; `lock` prints them.
+- **Author signatures** (`-sign`, ML-DSA-87 with your sealing key) sit inside the encryption: recipients can check who locked a file (`unlock -author`), outsiders can't even see who signed, and a recipient who holds the file key still can't forge content under the author's name. Without `-sign`, Lock gives secrecy, not authorship: anyone with your `lock.pub` can make a file you can open.
+- **Revoke** re-encrypts under a brand-new key for exactly the `-keep` list (never trusting the list stored in the file). It can't take back copies already opened or saved. Safety rules: with `-sign`, each original must be validly signed by that key, because the person losing access could have swapped in their own content (override: `-trust-content`); a signed file is never silently made unsigned (`-drop-signature`); removing your own access needs `-force`; files that fail are listed and left unchanged.
+- Check key IDs with people out of band; `lock` prints them.
 
 **Browser verifier:** `go run ./cmd/mkverifier` builds `dist/qvault-verifier.html`, a single page that checks a document, its `.ers` proof and the sealer's `qvault.pub` offline in any modern browser. It trusts DigiCert's timestamp root by default; other timestamp roots can be added on the page.
 
@@ -112,13 +115,14 @@ Besides unit, edge-case and end-to-end tests, two promises are checked **exhaust
 | Promise | What is checked | Result |
 |---|---|---|
 | A locked file opens to the original or not at all | Every truncation, every drop/reorder/repeat of chunks, every single-bit flip, for files of 1 to 4 chunks | 44,592 attacked files, none opened to anything else |
+| A signed locked file opens only to the original, with a valid author signature | Every truncation and every drop/reorder/repeat of chunks, with the content/signature boundary at every position relative to a chunk boundary | 78,371 attacked files, none opened to anything else |
 | The chain and its public-log anchors can't be rewritten, even with the sealing key | Every sequence of up to 4 seals from genuine, thief-built and forked chains | 7,380 chains, no counterexample |
 
 Each checker is also run against a deliberately broken implementation and must find the planted bug, so a pass means something. Assumptions: the underlying primitives (AES-GCM, HPKE/ML-KEM, ML-DSA, SLH-DSA, SHA-384, the TSA and the public log) are secure.
 
 ```bash
 go test ./...                                   # all tests; includes the Lock check (~10 s)
-QVAULT_VERIFY=1 go test -run Verif ./internal/seal/   # exhaustive chain check (~5 min)
+QVAULT_VERIFY=1 go test -run Verif ./internal/seal/ ./internal/lock/   # exhaustive chain and signed-file checks (~10 min)
 ```
 
 ---
@@ -135,7 +139,8 @@ QVAULT_VERIFY=1 go test -run Verif ./internal/seal/   # exhaustive chain check (
 - [x] Seal chain: every batch links to the previous one (`qvault verify-chain`)
 - [x] Publish chain heads to a public append-only log (Sigstore Rekor) with offline-verifiable receipts (`qvault publish`)
 - [x] **Lock:** quantum-safe encryption of files and folders, and sharing without re-encryption (`qvault lock`, `unlock`, `share`)
-- [ ] Lock: remove access (needs re-encryption), author signatures, keys in HSM/KMS
+- [x] Lock: remove access (`qvault revoke`, re-encryption) and author signatures (`lock -sign`, `unlock -author`)
+- [ ] Keys in HSM/KMS
 - [ ] Sealed, tamper-proof access logs
 - [ ] Connectors (Google Drive, Microsoft 365, Zoho, and others)
 - [x] Offline browser verifier: one self-contained HTML page (Go compiled to WebAssembly), nothing uploaded

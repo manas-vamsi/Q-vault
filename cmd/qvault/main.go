@@ -32,6 +32,8 @@ const usage = `qvault - quantum-safe document sealing
   qvault lock   [-to lock.pub[,other.pub]] [-out qvault-locked] <file|folder>
   qvault unlock [-key lock.key] [-out qvault-unlocked] <file.qvlock|folder>
   qvault share  [-key lock.key] -to their.pub <file.qvlock>
+  qvault revoke [-key lock.key] -keep a.pub[,b.pub] [-sign qvault.key] <file.qvlock|folder>
+  (lock also takes -sign qvault.key; unlock takes -author qvault.pub)
 `
 
 func main() {
@@ -59,6 +61,8 @@ func main() {
 		err = lockCmd(os.Args[2:])
 	case "unlock":
 		err = unlockCmd(os.Args[2:])
+	case "revoke":
+		err = revokeCmd(os.Args[2:])
 	case "share":
 		err = shareCmd(os.Args[2:])
 	default:

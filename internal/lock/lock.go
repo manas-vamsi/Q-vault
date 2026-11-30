@@ -13,8 +13,9 @@
 // data of every chunk and the HPKE info, so it can't be altered, and a DEK
 // that doesn't belong to this file is rejected (key commitment).
 //
-// Lock gives secrecy, not authorship: anyone with your lock.pub can make a
-// file you can open. Use Seal to prove who produced a document and when.
+// Without a signature, Lock gives secrecy, not authorship: anyone with your
+// lock.pub can make a file you can open. A locked file can carry an author
+// signature (ML-DSA-87, see author.go) inside its encrypted content.
 //
 // File layout: magic | uint32 header length | header JSON | chunks.
 package lock
@@ -64,6 +65,9 @@ type fixed struct {
 	ChunkSize int    `json:"chunk_size"`
 	Name      string `json:"name"`   // original file name, authenticated
 	Commit    []byte `json:"commit"` // HMAC-SHA384(DEK, label || file ID)
+	// SignatureSize is the size of the author trailer at the end of the
+	// encrypted content (author ID + signature); 0 means unsigned.
+	SignatureSize int `json:"signature_size,omitempty"`
 }
 
 // Recipient is one person's wrapped copy of the data key.
@@ -84,12 +88,13 @@ func KeyID(pub hpke.PublicKey) string {
 }
 
 // Encrypt reads plaintext from r and writes a locked file to w that each key
-// in to can open. name is the original file name, bound into the file.
-func Encrypt(w io.Writer, r io.Reader, to []hpke.PublicKey, name string) error {
-	return encrypt(w, r, to, name, defaultChunk)
+// in to can open. name is the original file name, bound into the file. If
+// author is not nil, the file is signed by author (see author.go).
+func Encrypt(w io.Writer, r io.Reader, to []hpke.PublicKey, name string, author Author) error {
+	return encrypt(w, r, to, name, defaultChunk, author)
 }
 
-func encrypt(w io.Writer, r io.Reader, to []hpke.PublicKey, name string, chunkSize int) error {
+func encrypt(w io.Writer, r io.Reader, to []hpke.PublicKey, name string, chunkSize int, author Author) error {
 	if len(to) == 0 {
 		return errors.New("lock: no recipients")
 	}
@@ -101,7 +106,13 @@ func encrypt(w io.Writer, r io.Reader, to []hpke.PublicKey, name string, chunkSi
 	rand.Read(dek) // crypto/rand.Read never fails
 	rand.Read(fileID)
 	h := header{Fixed: fixed{Format: format, Suite: suiteName, FileID: fileID, ChunkSize: chunkSize, Name: name, Commit: commitment(dek, fileID)}}
+	if author != nil {
+		h.Fixed.SignatureSize = authorIDSize + author.AuthorSignatureSize()
+	}
 	ad := associatedData(&h.Fixed)
+	if author != nil {
+		r = newSigningReader(r, ad, author, h.Fixed.SignatureSize)
+	}
 	seen := map[string]bool{}
 	for _, pub := range to {
 		if id := KeyID(pub); seen[id] {
@@ -156,44 +167,88 @@ func atEnd(r *bufio.Reader) (bool, error) {
 	return false, err
 }
 
+// Opened describes a decrypted file.
+type Opened struct {
+	Name     string // original file name bound into the file
+	AuthorID []byte // key ID the file claims as its author; nil if unsigned
+	Verified bool   // the author signature was checked against the given key
+}
+
 // Decrypt reads a locked file from r, writes the plaintext to w and returns
-// the original file name bound into it. Output is written chunk by chunk
-// after each chunk is authenticated; on error the caller must discard it.
-func Decrypt(w io.Writer, r io.Reader, priv hpke.PrivateKey) (string, error) {
+// what the file says about itself. If author is not nil, the file must carry
+// a valid signature by that key. Without it, a signed file's AuthorID is only
+// a claim (Verified is false). Output is written chunk by chunk after each
+// chunk is authenticated; on error the caller must discard it.
+func Decrypt(w io.Writer, r io.Reader, priv hpke.PrivateKey, author AuthorKey) (Opened, error) {
+	d, err := openLocked(r, priv)
+	if err != nil {
+		return Opened{}, err
+	}
+	return d.copyTo(w, author)
+}
+
+// decryptor is an opened locked file whose content has not been read yet.
+type decryptor struct {
+	br  *bufio.Reader
+	h   *header
+	ad  []byte
+	gcm cipher.AEAD
+}
+
+func openLocked(r io.Reader, priv hpke.PrivateKey) (*decryptor, error) {
 	br := bufio.NewReader(r)
 	h, ad, err := readHeader(br)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	dek, err := unwrap(h, priv, ad)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	gcm, err := newGCM(dek)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	buf := make([]byte, h.Fixed.ChunkSize+tagSize)
+	return &decryptor{br: br, h: h, ad: ad, gcm: gcm}, nil
+}
+
+// copyTo decrypts the content into w, holding back and checking the author
+// trailer of a signed file.
+func (d *decryptor) copyTo(w io.Writer, author AuthorKey) (Opened, error) {
+	op := Opened{Name: d.h.Fixed.Name}
+	var hb *holdback
+	out := w
+	if n := d.h.Fixed.SignatureSize; n > 0 {
+		hb = newHoldback(w, n)
+		out = hb
+	} else if author != nil {
+		return op, errors.New("lock: this file has no author signature")
+	}
+	buf := make([]byte, d.h.Fixed.ChunkSize+tagSize)
 	for i := uint64(0); ; i++ {
-		n, err := io.ReadFull(br, buf)
+		n, err := io.ReadFull(d.br, buf)
 		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-			return "", fmt.Errorf("lock: read: %w", err)
+			return op, fmt.Errorf("lock: read: %w", err)
 		}
-		last, err := atEnd(br)
+		last, err := atEnd(d.br)
 		if err != nil {
-			return "", fmt.Errorf("lock: read: %w", err)
+			return op, fmt.Errorf("lock: read: %w", err)
 		}
-		pt, err := gcm.Open(nil, nonce(i, last), buf[:n], ad)
+		pt, err := d.gcm.Open(nil, nonce(i, last), buf[:n], d.ad)
 		if err != nil {
-			return "", errors.New("lock: file was altered, cut short or reordered")
+			return op, errors.New("lock: file was altered, cut short or reordered")
 		}
-		if _, err := w.Write(pt); err != nil {
-			return "", fmt.Errorf("lock: write: %w", err)
+		if _, err := out.Write(pt); err != nil {
+			return op, fmt.Errorf("lock: write: %w", err)
 		}
 		if last {
-			return h.Fixed.Name, nil
+			break
 		}
 	}
+	if hb == nil {
+		return op, nil
+	}
+	return hb.check(op, d.ad, author)
 }
 
 // Share adds a recipient to a locked file without re-encrypting its content:
@@ -319,7 +374,8 @@ func readHeader(r io.Reader) (*header, []byte, error) {
 	if f.Format != format || f.Suite != suiteName {
 		return nil, nil, fmt.Errorf("lock: unsupported format %q", f.Format)
 	}
-	if f.ChunkSize <= 0 || f.ChunkSize > maxChunk || len(f.Name) > maxName || len(f.FileID) != 16 {
+	if f.ChunkSize <= 0 || f.ChunkSize > maxChunk || len(f.Name) > maxName || len(f.FileID) != 16 ||
+		f.SignatureSize < 0 || f.SignatureSize > maxTrailer || (f.SignatureSize > 0 && f.SignatureSize <= authorIDSize) {
 		return nil, nil, errors.New("lock: bad header")
 	}
 	return &h, associatedData(&f), nil
@@ -330,7 +386,11 @@ func readHeader(r io.Reader) (*header, []byte, error) {
 func associatedData(f *fixed) []byte {
 	h := sha512.New384()
 	h.Write([]byte(magic))
-	for _, field := range [][]byte{[]byte(f.Format), []byte(f.Suite), f.FileID, binary.BigEndian.AppendUint32(nil, uint32(f.ChunkSize)), []byte(f.Name), f.Commit} {
+	fields := [][]byte{[]byte(f.Format), []byte(f.Suite), f.FileID, binary.BigEndian.AppendUint32(nil, uint32(f.ChunkSize)), []byte(f.Name), f.Commit}
+	if f.SignatureSize > 0 { // only signed files have this field, so older unsigned files keep their AD
+		fields = append(fields, binary.BigEndian.AppendUint32(nil, uint32(f.SignatureSize)))
+	}
+	for _, field := range fields {
 		h.Write(binary.BigEndian.AppendUint32(nil, uint32(len(field))))
 		h.Write(field)
 	}

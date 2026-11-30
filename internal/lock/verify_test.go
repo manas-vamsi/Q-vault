@@ -24,6 +24,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"os"
 	"testing"
 )
 
@@ -31,8 +32,17 @@ const vChunk = 16
 
 type decryptFunc func(w io.Writer, r io.Reader, k hpke.PrivateKey) (string, error)
 
+// realDecrypt is Decrypt, checking the author signature when ak is set.
+func realDecrypt(ak AuthorKey) decryptFunc {
+	return func(w io.Writer, r io.Reader, k hpke.PrivateKey) (string, error) {
+		op, err := Decrypt(w, r, k, ak)
+		return op.Name, err
+	}
+}
+
 // lockedFile is a small locked file split into its header and chunks.
 type lockedFile struct {
+	chunk  int
 	plain  []byte
 	full   []byte
 	header []byte
@@ -41,19 +51,24 @@ type lockedFile struct {
 
 func makeLocked(t *testing.T, k hpke.PrivateKey, size int) lockedFile {
 	t.Helper()
+	return makeLockedWith(t, k, size, vChunk, nil)
+}
+
+func makeLockedWith(t *testing.T, k hpke.PrivateKey, size, chunk int, author Author) lockedFile {
+	t.Helper()
 	pt := make([]byte, size)
 	for i := range pt {
 		pt[i] = byte('a' + i%26)
 	}
 	var out bytes.Buffer
-	if err := encrypt(&out, bytes.NewReader(pt), []hpke.PublicKey{k.PublicKey()}, "v.txt", vChunk); err != nil {
+	if err := encrypt(&out, bytes.NewReader(pt), []hpke.PublicKey{k.PublicKey()}, "v.txt", chunk, author); err != nil {
 		t.Fatal(err)
 	}
 	full := out.Bytes()
 	hdrEnd := len(magic) + 4 + int(binary.BigEndian.Uint32(full[len(magic):]))
-	f := lockedFile{plain: pt, full: full, header: full[:hdrEnd]}
+	f := lockedFile{chunk: chunk, plain: pt, full: full, header: full[:hdrEnd]}
 	for body := full[hdrEnd:]; len(body) > 0; {
-		n := min(vChunk+tagSize, len(body))
+		n := min(f.chunk+tagSize, len(body))
 		f.chunks = append(f.chunks, body[:n])
 		body = body[n:]
 	}
@@ -118,7 +133,7 @@ func TestVerifyStreamIntegrity(t *testing.T) {
 	for _, size := range []int{0, 1, vChunk - 1, vChunk, vChunk + 1, 2 * vChunk, 3*vChunk - 1, 4 * vChunk} {
 		f := makeLocked(t, k, size)
 		flips := size == 2*vChunk && !testing.Short() // every bit of one 2-chunk file
-		bad, n := findViolation(f, k, Decrypt, flips)
+		bad, n := findViolation(f, k, realDecrypt(nil), flips)
 		if bad != "" {
 			t.Fatalf("size %d: COUNTEREXAMPLE: %s", size, bad)
 		}
@@ -167,4 +182,32 @@ func brokenDecryptIgnoringLastFlag(w io.Writer, r io.Reader, priv hpke.PrivateKe
 			return h.Fixed.Name, nil
 		}
 	}
+}
+
+// TestVerifySignedStreamIntegrity repeats the check for signed files, where
+// the author trailer is held back from the output. Chunks of 2 KiB put the
+// content/trailer boundary at every position relative to a chunk boundary.
+// A file passes only if it opens to exactly the original content AND the
+// author signature verifies.
+func TestVerifySignedStreamIntegrity(t *testing.T) {
+	k := key(t)
+	author := newTestAuthor(t)
+	const chunk = 2048
+	total := 0
+	if os.Getenv("QVAULT_VERIFY") == "" {
+		t.Skip("exhaustive signed-file check (~4 min): run with QVAULT_VERIFY=1")
+	}
+	for _, size := range []int{0, 1, chunk - 1, chunk, chunk + 1, 2*chunk + 100} {
+		f := makeLockedWith(t, k, size, chunk, author)
+		bad, n := findViolation(f, k, realDecrypt(author.Public()), false)
+		if bad != "" {
+			t.Fatalf("signed, size %d: COUNTEREXAMPLE: %s", size, bad)
+		}
+		var out bytes.Buffer
+		if op, err := Decrypt(&out, bytes.NewReader(f.full), k, author.Public()); err != nil || !op.Verified || !bytes.Equal(out.Bytes(), f.plain) {
+			t.Fatalf("signed, size %d: genuine file did not open and verify: %v", size, err)
+		}
+		total += n
+	}
+	t.Logf("checked %d modified signed files: none opened to anything but the original", total)
 }
