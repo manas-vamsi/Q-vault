@@ -1,6 +1,7 @@
 package seal
 
 import (
+	"context"
 	"crypto/mldsa"
 	"crypto/rand"
 	"encoding/json"
@@ -18,17 +19,28 @@ import (
 const slhParam = slhdsa.SHA2_128s
 
 const (
-	privFormat  = "qvault-key/v1"
-	pubFormat   = "qvault-pub/v1"
-	PrivKeyFile = "qvault.key"
-	PubKeyFile  = "qvault.pub"
+	privFormat = "qvault-key/v1"
+	// RemotePrivFormat marks a private key file whose ML-DSA-87 half is in
+	// a KMS or HSM.
+	RemotePrivFormat = "qvault-kms-key/v1"
+	pubFormat        = "qvault-pub/v1"
+	PrivKeyFile      = "qvault.key"
+	PubKeyFile       = "qvault.pub"
 )
 
 // PrivateKey is the hybrid sealing key: ML-DSA-87 and SLH-DSA together.
+// The ML-DSA-87 half is either local (mldsa) or held in a KMS or HSM
+// (remote, named by ref); mldsaPub is its public key in both cases.
 type PrivateKey struct {
-	mldsa *mldsa.PrivateKey
-	slh   slhdsa.PrivateKey
+	mldsa    *mldsa.PrivateKey
+	mldsaPub *mldsa.PublicKey
+	remote   MuSigner
+	ref      RemoteKey
+	slh      slhdsa.PrivateKey
 }
+
+// Remote reports where the ML-DSA-87 half lives, if not in the key file.
+func (k *PrivateKey) Remote() (RemoteKey, bool) { return k.ref, k.remote != nil }
 
 // PublicKey verifies seals made by the matching PrivateKey.
 type PublicKey struct {
@@ -43,6 +55,17 @@ type keyFile struct {
 	SLHDSA   []byte `json:"slhdsa"`
 }
 
+// remoteKeyFile is the private key file of a key whose ML-DSA-87 half is in
+// a KMS or HSM: a reference to it, its pinned public key, and the local
+// SLH-DSA private key.
+type remoteKeyFile struct {
+	Format string `json:"format"`
+	RemoteKey
+	MLDSA87Pub []byte `json:"mldsa87_pub"`
+	SLHParam   string `json:"slhdsa_param"`
+	SLHDSA     []byte `json:"slhdsa"`
+}
+
 // GenerateKey creates a fresh hybrid key pair.
 func GenerateKey() (*PrivateKey, error) {
 	m, err := mldsa.GenerateKey(mldsa.MLDSA87())
@@ -53,12 +76,12 @@ func GenerateKey() (*PrivateKey, error) {
 	if err != nil {
 		return nil, fmt.Errorf("generate SLH-DSA key: %w", err)
 	}
-	return &PrivateKey{mldsa: m, slh: s}, nil
+	return &PrivateKey{mldsa: m, mldsaPub: m.PublicKey(), slh: s}, nil
 }
 
 // Public returns the matching public key.
 func (k *PrivateKey) Public() *PublicKey {
-	return &PublicKey{mldsa: k.mldsa.PublicKey(), slh: k.slh.PublicKey()}
+	return &PublicKey{mldsa: k.mldsaPub, slh: k.slh.PublicKey()}
 }
 
 // WriteKeyPair saves a new key pair into dir with an unprotected private
@@ -84,9 +107,13 @@ func WriteKeyPairProtected(dir string, k *PrivateKey, pass []byte) error {
 			return fmt.Errorf("%s already exists, refusing to overwrite", filepath.Join(dir, name))
 		}
 	}
-	privJSON, err := json.MarshalIndent(keyFile{
-		Format: privFormat, MLDSA87: k.mldsa.Bytes(), SLHParam: slhParam.String(), SLHDSA: slhPriv,
-	}, "", "  ")
+	var priv any
+	if k.remote != nil {
+		priv = remoteKeyFile{Format: RemotePrivFormat, RemoteKey: k.ref, MLDSA87Pub: k.mldsaPub.Bytes(), SLHParam: k.slh.ID.String(), SLHDSA: slhPriv}
+	} else {
+		priv = keyFile{Format: privFormat, MLDSA87: k.mldsa.Bytes(), SLHParam: k.slh.ID.String(), SLHDSA: slhPriv}
+	}
+	privJSON, err := json.MarshalIndent(priv, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -113,10 +140,28 @@ func WriteKeyPairProtected(dir string, k *PrivateKey, pass []byte) error {
 func LoadPrivateKey(path string) (*PrivateKey, error) { return LoadPrivateKeyWithPassphrase(path, nil) }
 
 // LoadPrivateKeyWithPassphrase reads a private key file, protected or not.
+// A key whose ML-DSA-87 half is in a KMS or HSM needs LoadPrivateKeyWith.
 func LoadPrivateKeyWithPassphrase(path string, pass []byte) (*PrivateKey, error) {
+	return LoadPrivateKeyWith(context.Background(), path, pass, nil)
+}
+
+// LoadPrivateKeyWith reads a private key file, protected or not. If the
+// key's ML-DSA-87 half is held in a KMS or HSM, connect opens it, and one
+// check signature proves it is still the key this file was made for.
+func LoadPrivateKeyWith(ctx context.Context, path string, pass []byte, connect Connector) (*PrivateKey, error) {
 	b, err := keyfile.ReadPrivate(path, pass)
 	if err != nil {
 		return nil, err
+	}
+	var head struct {
+		Format string `json:"format"`
+	}
+	if json.Unmarshal(b, &head) == nil && head.Format == RemotePrivFormat {
+		k, err := loadRemoteKey(ctx, b, connect)
+		if err != nil {
+			return nil, fmt.Errorf("key %s: %w", path, err)
+		}
+		return k, nil
 	}
 	kf, id, err := parseKeyFile(b, privFormat)
 	if err != nil {
@@ -130,7 +175,30 @@ func LoadPrivateKeyWithPassphrase(path string, pass []byte) (*PrivateKey, error)
 	if err := s.UnmarshalBinary(kf.SLHDSA); err != nil {
 		return nil, fmt.Errorf("decode SLH-DSA private key: %w", err)
 	}
-	return &PrivateKey{mldsa: m, slh: s}, nil
+	return &PrivateKey{mldsa: m, mldsaPub: m.PublicKey(), slh: s}, nil
+}
+
+func loadRemoteKey(ctx context.Context, b []byte, connect Connector) (*PrivateKey, error) {
+	var kf remoteKeyFile
+	if err := json.Unmarshal(b, &kf); err != nil {
+		return nil, fmt.Errorf("not a Q-Vault key file: %w", err)
+	}
+	if connect == nil {
+		return nil, fmt.Errorf("its ML-DSA-87 half is held by %s (%s), which this command can't reach", kf.Provider, kf.KeyID)
+	}
+	id, err := slhdsa.IDByName(kf.SLHParam)
+	if err != nil {
+		return nil, err
+	}
+	s := slhdsa.PrivateKey{ID: id}
+	if err := s.UnmarshalBinary(kf.SLHDSA); err != nil {
+		return nil, fmt.Errorf("decode SLH-DSA private key: %w", err)
+	}
+	signer, err := connect(ctx, kf.RemoteKey)
+	if err != nil {
+		return nil, fmt.Errorf("connect to %s: %w", kf.Provider, err)
+	}
+	return remoteKey(ctx, kf.RemoteKey, kf.MLDSA87Pub, signer, s)
 }
 
 // LoadPublicKey reads a public key written by WriteKeyPair.

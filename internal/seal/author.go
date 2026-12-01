@@ -1,8 +1,8 @@
 package seal
 
 import (
+	"context"
 	"crypto/mldsa"
-	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
 )
@@ -23,9 +23,10 @@ func (k *PrivateKey) AuthorID() []byte { return k.Public().AuthorID() }
 
 // SignAuthor signs msg as the author of a locked file (ML-DSA-87 only:
 // per-file signing must be fast, and Lock's content integrity already rests
-// on AES-GCM and the key commitment).
+// on AES-GCM and the key commitment). With a KMS or HSM key this is one
+// remote signature per file.
 func (k *PrivateKey) SignAuthor(msg []byte) ([]byte, error) {
-	sig, err := k.mldsa.Sign(rand.Reader, msg, &mldsa.Options{Context: authorContext})
+	sig, err := k.signMLDSA(context.Background(), msg, authorContext)
 	if err != nil {
 		return nil, fmt.Errorf("author signature: %w", err)
 	}

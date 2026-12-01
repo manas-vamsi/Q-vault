@@ -19,7 +19,8 @@ import (
 
 const usage = `qvault - quantum-safe document sealing
 
-  qvault keygen [-dir .] [-no-passphrase]              create a sealing key pair (passphrase-protected)
+  qvault keygen [-dir .] [-no-passphrase] [-aws-kms KEY]   create a sealing key pair (passphrase-protected;
+                                                       -aws-kms keeps the ML-DSA-87 half in AWS KMS hardware)
   qvault protect-key <qvault.key|lock.key>             add passphrase protection to an existing key
   qvault seal   [-key qvault.key] [-out qvault-proofs] [-trust certs/] [-python python] [-no-pdf-check] -tsa URL
                 [-chain qvault.chain] <folder>
@@ -82,12 +83,23 @@ func keygen(args []string) error {
 	fs := flag.NewFlagSet("keygen", flag.ExitOnError)
 	dir := fs.String("dir", ".", "where to write qvault.key and qvault.pub")
 	noPass := fs.Bool("no-passphrase", false, "do not protect qvault.key with a passphrase (not recommended)")
+	awsKey := fs.String("aws-kms", "", "keep the ML-DSA-87 half in AWS KMS: key ID, ARN or alias of an existing ML_DSA_87 signing key")
 	fs.Parse(args)
-	pass, err := newKeyPassphrase(*noPass)
+	var k *seal.PrivateKey
+	var err error
+	if *awsKey != "" {
+		// Reach AWS before asking for a passphrase, so a wrong key ID or
+		// missing permission fails at once.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		k, err = newAWSKey(ctx, *awsKey)
+	} else {
+		k, err = seal.GenerateKey()
+	}
 	if err != nil {
 		return err
 	}
-	k, err := seal.GenerateKey()
+	pass, err := newKeyPassphrase(*noPass)
 	if err != nil {
 		return err
 	}
@@ -96,6 +108,10 @@ func keygen(args []string) error {
 	}
 	fmt.Printf("Wrote %s (keep secret) and %s (share freely)\n",
 		filepath.Join(*dir, seal.PrivKeyFile), filepath.Join(*dir, seal.PubKeyFile))
+	if ref, ok := k.Remote(); ok {
+		fmt.Printf("ML-DSA-87 half: %s key %s (it never leaves the provider).\n", ref.Provider, ref.KeyID)
+		fmt.Printf("SLH-DSA half: inside %s. A seal needs both, so neither half alone can forge one.\n", seal.PrivKeyFile)
+	}
 	return nil
 }
 

@@ -1,0 +1,107 @@
+package seal
+
+import (
+	"context"
+	"crypto/mldsa"
+	"crypto/rand"
+	"crypto/sha3"
+	"errors"
+	"fmt"
+
+	"github.com/cloudflare/circl/sign/slhdsa"
+)
+
+// MuSigner signs with an ML-DSA-87 private key that stays inside a KMS or
+// HSM. It is given μ, the 64-byte message representative of FIPS 204 (the
+// "external mu" interface, RFC 9881), and returns an ordinary ML-DSA-87
+// signature. AWS KMS (EXTERNAL_MU), Google Cloud KMS and PKCS#11 3.2 HSMs
+// offer this operation, so one interface covers them all.
+type MuSigner interface {
+	SignMu(ctx context.Context, mu []byte) ([]byte, error)
+}
+
+// RemoteKey names an ML-DSA-87 key held by a provider.
+type RemoteKey struct {
+	Provider string `json:"provider"` // e.g. "aws-kms"
+	KeyID    string `json:"key_id"`
+}
+
+// Connector opens the signer for a remote key reference.
+type Connector func(ctx context.Context, ref RemoteKey) (MuSigner, error)
+
+// keyCheckContext is the signing context of the self-check signature made
+// when a remote key is set up or loaded. It is never a seal or author context,
+// so a check signature can't be passed off as either.
+const keyCheckContext = "qvault-key-check/v1"
+
+// NewRemoteKey builds a sealing key whose ML-DSA-87 half is held by signer
+// (mldsaPub is its public key) and whose SLH-DSA half is generated here.
+// It makes one check signature to prove signer really holds that key.
+// ponytail: SLH-DSA stays local because AWS KMS has no SLH-DSA key type yet;
+// move it behind a second signer when a provider offers one.
+func NewRemoteKey(ctx context.Context, ref RemoteKey, mldsaPub []byte, signer MuSigner) (*PrivateKey, error) {
+	_, slh, err := slhdsa.GenerateKey(rand.Reader, slhParam)
+	if err != nil {
+		return nil, fmt.Errorf("generate SLH-DSA key: %w", err)
+	}
+	return remoteKey(ctx, ref, mldsaPub, signer, slh)
+}
+
+func remoteKey(ctx context.Context, ref RemoteKey, mldsaPub []byte, signer MuSigner, slh slhdsa.PrivateKey) (*PrivateKey, error) {
+	if ref.Provider == "" || ref.KeyID == "" || signer == nil {
+		return nil, errors.New("remote key needs a provider, a key ID and a signer")
+	}
+	pub, err := mldsa.NewPublicKey(mldsa.MLDSA87(), mldsaPub)
+	if err != nil {
+		return nil, fmt.Errorf("remote key's ML-DSA-87 public key: %w", err)
+	}
+	k := &PrivateKey{mldsaPub: pub, remote: signer, ref: ref, slh: slh}
+	if _, err := k.signMLDSA(ctx, []byte("Q-Vault key check"), keyCheckContext); err != nil {
+		return nil, fmt.Errorf("%s key %s: %w", ref.Provider, ref.KeyID, err)
+	}
+	return k, nil
+}
+
+// signMLDSA returns a pure ML-DSA-87 signature of msg under sigContext, made
+// by the local key or by the remote signer. A remote signature is never
+// trusted as returned: it must verify under the pinned public key, so a
+// swapped key, a tampered reply or a wrong μ can't end up in a seal.
+func (k *PrivateKey) signMLDSA(ctx context.Context, msg []byte, sigContext string) ([]byte, error) {
+	opts := &mldsa.Options{Context: sigContext}
+	if k.remote == nil {
+		return k.mldsa.Sign(rand.Reader, msg, opts)
+	}
+	mu, err := externalMu(k.mldsaPub.Bytes(), sigContext, msg)
+	if err != nil {
+		return nil, err
+	}
+	sig, err := k.remote.SignMu(ctx, mu)
+	if err != nil {
+		return nil, fmt.Errorf("remote signing failed: %w", err)
+	}
+	if err := mldsa.Verify(k.mldsaPub, msg, sig, opts); err != nil {
+		return nil, errors.New("the remote key returned a signature that does not verify under this key's public key (wrong key, or the reply was altered)")
+	}
+	return sig, nil
+}
+
+// externalMu computes the FIPS 204 message representative for pure ML-DSA:
+//
+//	μ = SHAKE256( SHAKE256(pk, 64) || 0x00 || len(ctx) || ctx || msg, 64 )
+//
+// (Algorithm 2 line 10 and Algorithm 7 line 6; RFC 9881 section 8.) Signing
+// μ with the "external mu" operation gives the same signature as signing msg
+// with context ctx, which is why verifiers need nothing new.
+func externalMu(pub []byte, sigContext string, msg []byte) ([]byte, error) {
+	if len(sigContext) > 255 {
+		return nil, errors.New("signing context longer than 255 bytes")
+	}
+	h := sha3.NewSHAKE256()
+	h.Write(sha3.SumSHAKE256(pub, 64))
+	h.Write([]byte{0, byte(len(sigContext))})
+	h.Write([]byte(sigContext))
+	h.Write(msg)
+	mu := make([]byte, 64)
+	h.Read(mu)
+	return mu, nil
+}

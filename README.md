@@ -88,6 +88,24 @@ go build -o qvault ./cmd/qvault
 
 The PDF helper runs Python in isolated mode (`-I`), so install pyHanko in a virtual environment as shown, not with `pip --user`.
 
+**Sealing key in AWS KMS (optional):**
+
+The ML-DSA-87 half of the sealing key can live in AWS KMS, where it is generated and used inside FIPS 140-3 Level 3 hardware and can't be exported. You create the KMS key, so its policy, region and CloudTrail audit log stay under your control:
+
+```bash
+aws kms create-key --key-spec ML_DSA_87 --key-usage SIGN_VERIFY --region ap-south-1
+./qvault keygen -aws-kms <key ID, ARN or alias>   # needs kms:GetPublicKey once
+./qvault seal -tsa http://timestamp.digicert.com ./documents   # needs kms:Sign only
+```
+
+- Q-Vault sends AWS only a 64-byte value (the FIPS 204 "external mu"), never documents or their hashes. One batch costs one key check and one signature.
+- Every signature AWS returns is verified against the public key pinned in `qvault.key` before it is used, so a swapped key or an altered reply can't produce a seal.
+- AWS KMS has no SLH-DSA key type yet, so the SLH-DSA half stays in the passphrase-protected `qvault.key`. A seal needs both halves: neither AWS access alone nor the key file alone can forge one.
+- `qvault.pub` and proofs are unchanged, and verifying never contacts AWS.
+- Lock author signatures (`lock -sign`) use only the ML-DSA-87 half, so anyone allowed `kms:Sign` on the key can sign files as the author. Grant `kms:Sign` narrowly and alert on it in CloudTrail.
+- Keep `qvault.key` passphrase-protected even with KMS: it holds the SLH-DSA half and the pinned KMS key.
+- Credentials come from the standard AWS chain (environment, SSO or shared profiles, instance or container role).
+
 **Lock (secrecy):**
 
 ```bash
@@ -141,12 +159,12 @@ QVAULT_VERIFY=1 go test -run Verif ./internal/seal/ ./internal/lock/   # exhaust
 - [x] **Lock:** quantum-safe encryption of files and folders, and sharing without re-encryption (`qvault lock`, `unlock`, `share`)
 - [x] Lock: remove access (`qvault revoke`, re-encryption) and author signatures (`lock -sign`, `unlock -author`)
 - [x] Passphrase-protected private keys (Argon2id + AES-256-GCM): `keygen` and `lock-keygen` protect new keys; `protect-key` protects existing ones; scripts can use `QVAULT_PASSPHRASE`
-- [ ] Keys in cloud KMS (Google Cloud KMS supports both ML-DSA-87 and SLH-DSA-SHA2-128s) and on-premise HSMs (PKCS#11 3.2)
+- [x] Sealing key in AWS KMS (`keygen -aws-kms`): ML-DSA-87 half in FIPS 140-3 Level 3 hardware via the FIPS 204 external-mu interface; provider-neutral, so other key stores plug in the same way
+- [ ] SLH-DSA half in a KMS too (AWS has no SLH-DSA key type yet), Google Cloud KMS, on-premise HSMs (PKCS#11 3.2), Lock keys in a KMS
 - [ ] Sealed, tamper-proof access logs
 - [ ] Connectors (Google Drive, Microsoft 365, Zoho, and others)
 - [x] Offline browser verifier: one self-contained HTML page (Go compiled to WebAssembly), nothing uploaded
 - [ ] Web dashboard
-- [ ] HSM / KMS integration (on-premise and cloud)
 - [ ] External cryptographic audit
 
 ---

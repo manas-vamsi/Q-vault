@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/hpke"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"golang.org/x/term"
 
@@ -74,9 +76,12 @@ func warnIfPlain(path string) {
 	}
 }
 
-// loadSealPrivate loads a sealing key, asking for its passphrase if needed.
+// loadSealPrivate loads a sealing key, asking for its passphrase if needed
+// and connecting to the KMS or HSM that holds its ML-DSA-87 half, if any.
 func loadSealPrivate(path string) (*seal.PrivateKey, error) {
-	k, err := seal.LoadPrivateKey(path)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	k, err := seal.LoadPrivateKeyWith(ctx, path, nil, connectRemote)
 	if err == nil {
 		warnIfPlain(path)
 	}
@@ -87,7 +92,7 @@ func loadSealPrivate(path string) (*seal.PrivateKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	return seal.LoadPrivateKeyWithPassphrase(path, p)
+	return seal.LoadPrivateKeyWith(ctx, path, p, connectRemote)
 }
 
 // loadLockPrivate loads a Lock key, asking for its passphrase if needed.
@@ -131,7 +136,7 @@ func protectKeyCmd(args []string) error {
 	var kf struct {
 		Format string `json:"format"`
 	}
-	if json.Unmarshal(b, &kf) != nil || (kf.Format != "qvault-key/v1" && kf.Format != "qvault-lock-key/v1") {
+	if json.Unmarshal(b, &kf) != nil || (kf.Format != "qvault-key/v1" && kf.Format != seal.RemotePrivFormat && kf.Format != "qvault-lock-key/v1") {
 		return fmt.Errorf("%s is not a Q-Vault private key file", path)
 	}
 	p, err := newKeyPassphrase(false)

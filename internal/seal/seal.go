@@ -142,7 +142,7 @@ func SealDigests(ctx context.Context, k *PrivateKey, groups [][][]byte, now time
 		return Seal{}, nil, fmt.Errorf("trusted timestamp: %w", err)
 	}
 	msg := s.statement()
-	if s.MLDSA87, err = k.mldsa.Sign(rand.Reader, msg, &mldsa.Options{Context: Context}); err != nil {
+	if s.MLDSA87, err = k.signMLDSA(ctx, msg, Context); err != nil {
 		return Seal{}, nil, fmt.Errorf("ML-DSA sign: %w", err)
 	}
 	if s.SLHDSASig, err = slhdsa.SignRandomized(&k.slh, rand.Reader, slhdsa.NewMessage(msg), []byte(Context)); err != nil {
