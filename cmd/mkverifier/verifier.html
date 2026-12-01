@@ -143,12 +143,13 @@
         <dt>Sealed on</dt><dd>${esc(new Date(r.sealedAt).toLocaleString())}</dd>
         <dt>Date vouched by</dt><dd>${esc(r.tsa)}</dd>
         <dt>Signatures</dt><dd>ML-DSA-87 + SLH-DSA (both checked)</dd>
+        <dt>Sealer's key ID</dt><dd><code>${esc(r.keyId)}</code></dd>
         <dt>Batch</dt><dd>#${esc(r.batch)}</dd>
         <dt>Renewed</dt><dd>${r.renewals ? esc(r.renewals) + " time(s)" : "not yet"}; renew before ${esc(new Date(r.renewBy).toLocaleDateString())}</dd>
         ${r.pdf ? `<dt>PDF signatures when sealed</dt><dd>${esc(r.pdf)}</dd>` : ""}
       </dl>
       ${renamed}
-      <p class="warn">Make sure the public key really came from the organisation that sealed this document; the result is only as trustworthy as that key. This page does not check the sealer's batch chain or public-log receipts; use <code>qvault verify -chain</code> for that.</p></div>`;
+      <p class="warn">Make sure the public key really came from the organisation that sealed this document: compare the key ID above with the one they gave you (by phone or in person). The result is only as trustworthy as that key. This page does not check the sealer's batch chain or public-log receipts; use <code>qvault verify -chain</code> for that.</p></div>`;
   }
 
   btn.addEventListener("click", async () => {

@@ -4,6 +4,9 @@ import (
 	"context"
 	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,6 +49,23 @@ func (k *PrivateKey) Remote() (RemoteKey, bool) { return k.ref, k.remote != nil 
 type PublicKey struct {
 	mldsa *mldsa.PublicKey
 	slh   slhdsa.PublicKey
+}
+
+// KeyID names a whole sealing key for people to compare by phone or in
+// person: 16 bytes of SHA-256 over a label and BOTH public halves, so a
+// qvault.pub with either half swapped shows a different ID. (AuthorID
+// covers only the ML-DSA-87 half and stays inside locked files.)
+func (k *PublicKey) KeyID() string {
+	slh, err := k.slh.MarshalBinary()
+	if err != nil {
+		panic("seal: SLH-DSA public key does not encode: " + err.Error()) // keys built by this package always encode
+	}
+	h := sha256.New()
+	for _, part := range [][]byte{[]byte("qvault-key-id/v1"), k.mldsa.Bytes(), []byte(k.slh.ID.String()), slh} {
+		h.Write(binary.BigEndian.AppendUint32(nil, uint32(len(part))))
+		h.Write(part)
+	}
+	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
 type keyFile struct {

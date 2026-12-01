@@ -25,7 +25,7 @@ var defaultRoots []byte
 
 func main() {
 	// qvaultVerify(doc: Uint8Array, proof: Uint8Array, pubKeyText: string, rootsText: string)
-	//   -> {ok, error?, sealedAt, tsa, document, batch, pdf}
+	//   -> {ok, error?, sealedAt, tsa, document, batch, pdf, keyId}
 	js.Global().Set("qvaultVerify", js.FuncOf(func(_ js.Value, args []js.Value) any {
 		if len(args) != 4 {
 			return fail(errors.New("internal: qvaultVerify needs 4 arguments"))
@@ -74,6 +74,7 @@ func verify(doc, proof []byte, pubText, rootsText string) map[string]any {
 		"pdf":      pdf,
 		"renewals": len(p.Renewals),
 		"renewBy":  p.RenewBy().Format(time.RFC3339),
+		"keyId":    k.KeyID(),
 	}
 }
 

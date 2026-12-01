@@ -118,7 +118,16 @@ aws kms create-key --key-spec ML_DSA_87 --key-usage SIGN_VERIFY --region ap-sout
 
 - **Author signatures** (`-sign`, ML-DSA-87 with your sealing key) sit inside the encryption: recipients can check who locked a file (`unlock -author`), outsiders can't even see who signed, and a recipient who holds the file key still can't forge content under the author's name. Without `-sign`, Lock gives secrecy, not authorship: anyone with your `lock.pub` can make a file you can open.
 - **Revoke** re-encrypts under a brand-new key for exactly the `-keep` list (never trusting the list stored in the file). It can't take back copies already opened or saved. Safety rules: with `-sign`, each original must be validly signed by that key, because the person losing access could have swapped in their own content (override: `-trust-content`); a signed file is never silently made unsigned (`-drop-signature`); removing your own access needs `-force`; files that fail are listed and left unchanged.
-- A public key only proves who signed if it really is that person's. Each person makes their own keys (never make keys for someone else) and reads out their key ID by phone or in person: `keygen`, `lock-keygen`, `lock -sign` and `unlock -author` all print it.
+- A public key only proves who signed if it really is that person's. Each person makes their own keys (never make keys for someone else) and reads out their key ID by phone or in person: `keygen`, `lock-keygen`, `lock -sign`, `unlock -author`, `verify` and the browser verifier all show it. A sealing key's ID covers both halves, so a `qvault.pub` with either half swapped shows a different ID.
+
+**Signed receipts (proof the other side received a file):** the receiver seals what they opened with their own sealing key and sends back the proofs:
+
+```bash
+./qvault unlock -key lock.key -author hr-qvault.pub -out opened qvault-locked
+./qvault seal -tsa http://timestamp.digicert.com -out receipts opened   # signed with the receiver's own qvault.key
+```
+
+The sender checks each receipt against its own original with the receiver's `qvault.pub` (`qvault verify -pub ravi-qvault.pub offer.txt receipts/offer.txt.*.ers`) and compares the "Sealed by key" ID with the one the receiver gave them. VALID proves the receiver's key held exactly that content at the timestamped time. It does not prove they read or agreed to it; that is e-signing. Only hashes leave the receiver.
 
 **Browser verifier:** `go run ./cmd/mkverifier` builds `dist/qvault-verifier.html`, a single page that checks a document, its `.ers` proof and the sealer's `qvault.pub` offline in any modern browser. It trusts DigiCert's timestamp root by default; other timestamp roots can be added on the page.
 

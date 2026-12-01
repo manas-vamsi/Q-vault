@@ -97,6 +97,16 @@ func proofOf(t *testing.T, dir, rel string) string {
 	return m[0]
 }
 
+// keyID returns the key ID that keygen printed.
+func keyID(t *testing.T, out string) string {
+	t.Helper()
+	m := regexp.MustCompile(`Key ID ([0-9a-f]{32})`).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("no key ID in:\n%s", out)
+	}
+	return m[1]
+}
+
 func TestSealVerifyFlow(t *testing.T) {
 	dir := t.TempDir()
 	srv := tsatest.New(t)
@@ -110,14 +120,14 @@ func TestSealVerifyFlow(t *testing.T) {
 		return []string{"verify", "-pub", pub, "-tsa-roots", "tsa-roots", "-chain", filepath.Join("keys", "qvault.chain"), file, proofOf(t, dir, filepath.Base(file))}
 	}
 
-	ok(t, dir, "keep secret", "keygen", "-dir", "keys")
+	id := keyID(t, ok(t, dir, "keep secret", "keygen", "-dir", "keys"))
 	fails(t, dir, "already exists", "keygen", "-dir", "keys")
 	fails(t, dir, "needs -tsa", "seal", "-key", key, "-no-pdf-check", "docs")
 	fails(t, dir, "inside the folder being sealed", "seal", "-key", key, "-no-pdf-check", "-tsa", srv.URL, ".")
 
 	ok(t, dir, "Sealed 2 files", seal...)
 	out := ok(t, dir, "VALID", verify(filepath.Join("docs", "deed.txt"))...)
-	for _, want := range []string{"Sealed as: deed.txt", "Batch #0 is in the chain"} {
+	for _, want := range []string{"Sealed as: deed.txt", "Sealed by key " + id, "Batch #0 is in the chain"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("verify output lacks %q:\n%s", want, out)
 		}
@@ -317,16 +327,8 @@ func TestSignAndRevokeFlow(t *testing.T) {
 	}
 	// keygen prints the key ID people compare by phone; it must be the same
 	// ID that lock -sign and unlock -author show, and differ between keys.
-	keyID := func(out string) string {
-		t.Helper()
-		m := regexp.MustCompile(`Key ID ([0-9a-f]{32})`).FindStringSubmatch(out)
-		if m == nil {
-			t.Fatalf("no key ID in:\n%s", out)
-		}
-		return m[1]
-	}
-	hrID := keyID(ok(t, dir, "keep secret", "keygen", "-dir", mkdir(t, dir, "hrseal")))
-	if fakeID := keyID(ok(t, dir, "keep secret", "keygen", "-dir", mkdir(t, dir, "fakeseal"))); fakeID == hrID {
+	hrID := keyID(t, ok(t, dir, "keep secret", "keygen", "-dir", mkdir(t, dir, "hrseal")))
+	if fakeID := keyID(t, ok(t, dir, "keep secret", "keygen", "-dir", mkdir(t, dir, "fakeseal"))); fakeID == hrID {
 		t.Fatal("two different keys printed the same key ID")
 	}
 	k := func(who, f string) string { return filepath.Join("keys", who, f) }

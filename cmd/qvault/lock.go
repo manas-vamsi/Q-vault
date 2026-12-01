@@ -2,7 +2,6 @@ package main
 
 import (
 	"crypto/hpke"
-	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -89,7 +88,7 @@ func lockCmd(args []string) error {
 	}
 	fmt.Println("Check these IDs with each person (e.g. by phone) so nobody slipped you a fake lock.pub.")
 	if author != nil {
-		fmt.Printf("Signed as author key %s: recipients can check it with your qvault.pub (unlock -author).\n", hex.EncodeToString(author.AuthorID()))
+		fmt.Printf("Signed as author key %s: recipients can check it with your qvault.pub (unlock -author).\n", author.(*seal.PrivateKey).Public().KeyID()) // loadAuthor only returns sealing keys
 	}
 	fmt.Println("The originals are untouched: delete them yourself once you have checked the locked copies.")
 	return nil
@@ -109,14 +108,15 @@ func unlockCmd(args []string) error {
 		return err
 	}
 	var ak lock.AuthorKey // stays a nil interface unless -author is given
+	var authorID string
 	if *authorPub != "" {
 		pub, err := seal.LoadPublicKey(*authorPub)
 		if err != nil {
 			return err
 		}
-		ak = pub
+		ak, authorID = pub, pub.KeyID()
 	}
-	claims := map[string]int{} // unverified author claims, by key ID
+	unchecked := 0 // files with an author signature nobody checked
 	n := 0
 	err = eachFile(fs.Arg(0), *out, func(src, rel string) error {
 		if !strings.HasSuffix(rel, lockExt) {
@@ -140,7 +140,7 @@ func unlockCmd(args []string) error {
 				return fmt.Errorf("this file was locked as %q but is named %q (renamed or swapped?)", pdfcheck.Clean(op.Name), pdfcheck.Clean(path.Base(rel)))
 			}
 			if op.AuthorID != nil && !op.Verified {
-				claims[hex.EncodeToString(op.AuthorID)]++
+				unchecked++
 			}
 			return nil
 		})
@@ -157,10 +157,10 @@ func unlockCmd(args []string) error {
 	}
 	fmt.Printf("Opened %d files into %s\n", n, *out)
 	if ak != nil {
-		fmt.Printf("All %d files are signed by author key %s (verified).\n", n, hex.EncodeToString(ak.AuthorID()))
+		fmt.Printf("All %d files are signed by author key %s (verified).\n", n, authorID)
 	}
-	for id, c := range claims {
-		fmt.Printf("%d file(s) claim to be signed by author key %s, NOT checked: add -author <their qvault.pub> to verify.\n", c, id)
+	if unchecked > 0 {
+		fmt.Printf("%d file(s) carry an author signature that was NOT checked: add -author <their qvault.pub> to verify.\n", unchecked)
 	}
 	return nil
 }
@@ -289,7 +289,7 @@ func revokeOne(src string, k hpke.PrivateKey, pubs []hpke.PublicKey, kept map[st
 			return err
 		}
 		if orig.AuthorID != nil && author == nil && !drop {
-			return fmt.Errorf("signed by author key %s; re-sign it with -sign, or pass -drop-signature", hex.EncodeToString(orig.AuthorID))
+			return errors.New("this file is signed by its author; re-sign it with -sign, or pass -drop-signature")
 		}
 		return nil
 	}, func() { in.Close() })

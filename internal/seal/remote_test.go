@@ -66,6 +66,52 @@ func newRemoteTestKey(t *testing.T) (*PrivateKey, *fakeHSM) {
 // TestExternalMuMatchesStandardLibrary: a signature made from OUR μ must
 // verify with the standard library's ordinary Verify, which derives μ from
 // the message and context by itself. So the two derivations agree.
+// TestKeyIDCoversBothHalves: the ID people compare by phone must change if
+// either half of qvault.pub is swapped. Otherwise someone allowed to use a
+// KMS key could pair its real ML-DSA half with their own SLH-DSA half, pass
+// the phone check, and forge seals.
+func TestKeyIDCoversBothHalves(t *testing.T) {
+	a, err := GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pa, pb := a.Public(), b.Public()
+	swappedSLH := &PublicKey{mldsa: pa.mldsa, slh: pb.slh}
+	swappedMLDSA := &PublicKey{mldsa: pb.mldsa, slh: pa.slh}
+	if !bytes.Equal(swappedSLH.AuthorID(), pa.AuthorID()) {
+		t.Fatal("setup: AuthorID should ignore the SLH-DSA half")
+	}
+	if swappedSLH.KeyID() == pa.KeyID() || swappedMLDSA.KeyID() == pa.KeyID() || pa.KeyID() == pb.KeyID() {
+		t.Fatal("a swapped half kept the same key ID")
+	}
+	if len(pa.KeyID()) != 32 {
+		t.Fatalf("key ID %q is not 16 bytes of hex", pa.KeyID())
+	}
+	dir := t.TempDir()
+	if err := WriteKeyPair(dir, a); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadPublicKey(filepath.Join(dir, PubKeyFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.KeyID() != pa.KeyID() {
+		t.Fatal("key ID changed after saving and loading qvault.pub")
+	}
+	// People write key IDs down, so the format must never change silently.
+	fixed, err := LoadPublicKey(filepath.Join("testdata", "keyid.pub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fixed.KeyID(); got != "df3cb01c8170fa4241eb770f2d56e697" {
+		t.Fatalf("key ID of testdata/keyid.pub changed: %s", got)
+	}
+}
+
 func TestExternalMuMatchesStandardLibrary(t *testing.T) {
 	sk, _ := mldsa.GenerateKey(mldsa.MLDSA87())
 	pub := sk.PublicKey()
