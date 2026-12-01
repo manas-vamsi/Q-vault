@@ -118,7 +118,7 @@ aws kms create-key --key-spec ML_DSA_87 --key-usage SIGN_VERIFY --region ap-sout
 
 - **Author signatures** (`-sign`, ML-DSA-87 with your sealing key) sit inside the encryption: recipients can check who locked a file (`unlock -author`), outsiders can't even see who signed, and a recipient who holds the file key still can't forge content under the author's name. Without `-sign`, Lock gives secrecy, not authorship: anyone with your `lock.pub` can make a file you can open.
 - **Revoke** re-encrypts under a brand-new key for exactly the `-keep` list (never trusting the list stored in the file). It can't take back copies already opened or saved. Safety rules: with `-sign`, each original must be validly signed by that key, because the person losing access could have swapped in their own content (override: `-trust-content`); a signed file is never silently made unsigned (`-drop-signature`); removing your own access needs `-force`; files that fail are listed and left unchanged.
-- Check key IDs with people out of band; `lock` prints them.
+- A public key only proves who signed if it really is that person's. Each person makes their own keys (never make keys for someone else) and reads out their key ID by phone or in person: `keygen`, `lock-keygen`, `lock -sign` and `unlock -author` all print it.
 
 **Browser verifier:** `go run ./cmd/mkverifier` builds `dist/qvault-verifier.html`, a single page that checks a document, its `.ers` proof and the sealer's `qvault.pub` offline in any modern browser. It trusts DigiCert's timestamp root by default; other timestamp roots can be added on the page.
 

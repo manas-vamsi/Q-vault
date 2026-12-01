@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -314,14 +315,26 @@ func TestSignAndRevokeFlow(t *testing.T) {
 	for _, who := range []string{"hr", "auditor", "outsider"} {
 		ok(t, dir, "Key ID", "lock-keygen", "-dir", mkdir(t, dir, filepath.Join("keys", who)))
 	}
-	ok(t, dir, "keep secret", "keygen", "-dir", mkdir(t, dir, "hrseal"))
-	ok(t, dir, "keep secret", "keygen", "-dir", mkdir(t, dir, "fakeseal"))
+	// keygen prints the key ID people compare by phone; it must be the same
+	// ID that lock -sign and unlock -author show, and differ between keys.
+	keyID := func(out string) string {
+		t.Helper()
+		m := regexp.MustCompile(`Key ID ([0-9a-f]{32})`).FindStringSubmatch(out)
+		if m == nil {
+			t.Fatalf("no key ID in:\n%s", out)
+		}
+		return m[1]
+	}
+	hrID := keyID(ok(t, dir, "keep secret", "keygen", "-dir", mkdir(t, dir, "hrseal")))
+	if fakeID := keyID(ok(t, dir, "keep secret", "keygen", "-dir", mkdir(t, dir, "fakeseal"))); fakeID == hrID {
+		t.Fatal("two different keys printed the same key ID")
+	}
 	k := func(who, f string) string { return filepath.Join("keys", who, f) }
 	sealKey, sealPub := filepath.Join("hrseal", "qvault.key"), filepath.Join("hrseal", "qvault.pub")
 	locked := filepath.Join("qvault-locked", "ravi.txt.qvlock")
 
-	ok(t, dir, "Signed as author key", "lock", "-to", k("hr", "lock.pub"), "-sign", sealKey, "hr")
-	ok(t, dir, "(verified)", "unlock", "-key", k("hr", "lock.key"), "-author", sealPub, "-out", "o1", locked)
+	ok(t, dir, "Signed as author key "+hrID, "lock", "-to", k("hr", "lock.pub"), "-sign", sealKey, "hr")
+	ok(t, dir, "signed by author key "+hrID+" (verified)", "unlock", "-key", k("hr", "lock.key"), "-author", sealPub, "-out", "o1", locked)
 	ok(t, dir, "NOT checked", "unlock", "-key", k("hr", "lock.key"), "-out", "o2", locked)
 	fails(t, dir, "different author", "unlock", "-key", k("hr", "lock.key"), "-author", filepath.Join("fakeseal", "qvault.pub"), "-out", "o3", locked)
 

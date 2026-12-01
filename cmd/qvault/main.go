@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"crypto/x509"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"os"
@@ -108,6 +109,8 @@ func keygen(args []string) error {
 	}
 	fmt.Printf("Wrote %s (keep secret) and %s (share freely)\n",
 		filepath.Join(*dir, seal.PrivKeyFile), filepath.Join(*dir, seal.PubKeyFile))
+	fmt.Printf("Key ID %s: tell it to people who check your signatures (by phone or in person), so they know %s is really yours.\n",
+		hex.EncodeToString(k.AuthorID()), seal.PubKeyFile)
 	if ref, ok := k.Remote(); ok {
 		fmt.Printf("ML-DSA-87 half: %s key %s (it never leaves the provider).\n", ref.Provider, ref.KeyID)
 		fmt.Printf("SLH-DSA half: inside %s. A seal needs both, so neither half alone can forge one.\n", seal.PrivKeyFile)
