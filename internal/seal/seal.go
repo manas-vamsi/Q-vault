@@ -19,8 +19,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cloudflare/circl/sign/slhdsa"
@@ -168,15 +171,20 @@ func SealDir(ctx context.Context, k *PrivateKey, dir, outDir string, opts Option
 	// ponytail: a file edited between the PDF check and hashing is not detected; lock or copy files if that matters.
 	metas := make([][]byte, len(files))
 	groups := make([][][]byte, len(files))
-	for i, rel := range files {
+	err = parallel(len(files), func(i int) error {
+		rel := files[i]
 		d, err := hashFile(filepath.Join(dir, filepath.FromSlash(rel)))
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if metas[i], err = json.Marshal(Meta{File: rel, Validation: checks[rel]}); err != nil {
-			return nil, fmt.Errorf("encode metadata: %w", err)
+			return fmt.Errorf("encode metadata: %w", err)
 		}
 		groups[i] = [][]byte{d, merkle.Sum(metas[i])}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	var sealed []Sealed
 	err = sealBatch(ctx, k, groups, opts, func(s Seal, rhts [][][][]byte) error {
@@ -236,25 +244,66 @@ func writeProofs(s Seal, rhts [][][][]byte, files []string, metas [][]byte, chec
 	// later writes new proofs instead of colliding with the old ones.
 	batch := hex.EncodeToString(s.Hash())[:16]
 	sealed := make([]Sealed, len(files))
-	for i, rel := range files {
+	err := parallel(len(files), func(i int) error {
+		rel := files[i]
 		pl, err := stampPayload(s, metas[i])
 		if err != nil {
-			return nil, err
+			return err
 		}
 		der, err := ers.Marshal(ers.Record{Stamps: []ers.Stamp{{ReducedHashtree: rhts[i], TimeStamp: s.TSAToken, Seal: pl}}})
 		if err != nil {
-			return nil, fmt.Errorf("encode evidence record: %w", err)
+			return fmt.Errorf("encode evidence record: %w", err)
 		}
 		out := filepath.Join(outDir, filepath.FromSlash(rel)+"."+batch+ProofExt)
 		if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
-			return nil, fmt.Errorf("create proof dir: %w", err)
+			return fmt.Errorf("create proof dir: %w", err)
 		}
 		if err := writeNewBytes(out, 0o644, der); err != nil {
-			return nil, err
+			return err
 		}
 		sealed[i] = Sealed{File: rel, Validation: checks[rel]}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return sealed, nil
+}
+
+// fileWorkers is how many files are hashed or written at once. Most of the
+// time per file is the OS (and antivirus) opening it, not CPU, so this is
+// more than the core count.
+// ponytail: fixed pool; make it a flag if slow network drives need tuning.
+var fileWorkers = 4 * runtime.GOMAXPROCS(0)
+
+// parallel calls fn(i) for every i in [0, n) on up to fileWorkers goroutines.
+// It stops handing out work after the first failure and returns the error of
+// the lowest failing index, so the result doesn't depend on scheduling.
+func parallel(n int, fn func(i int) error) error {
+	errs := make([]error, n)
+	var next atomic.Int64
+	var failed atomic.Bool
+	var wg sync.WaitGroup
+	for range min(n, fileWorkers) {
+		wg.Go(func() {
+			for !failed.Load() {
+				i := int(next.Add(1) - 1)
+				if i >= n {
+					return
+				}
+				if errs[i] = fn(i); errs[i] != nil {
+					failed.Store(true)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // checkPDFs runs the PDF checker on every .pdf file, keyed by relative path.
