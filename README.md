@@ -133,6 +133,8 @@ The sender checks each receipt against its own original with the receiver's `qva
 
 `-trust` points to a folder of root certificates (for example CCA India roots). Without it, PDF signatures are still checked for integrity but reported as not trusted. Use `-no-pdf-check` to skip PDF checks.
 
+**Forged-deed demo:** `python demo/forged_deed_demo.py` (from the repo root, with the `.venv` Python and a built `qvault.exe`/`qvault`) signs a fictional sale deed with RSA-2048, seals it, then forges a second deed with the same RSA key, simulating RSA broken in the future. A standard PDF signature check accepts both deeds; `qvault verify` accepts only the genuine one. Output goes to a new `qvault-demo-<time>` folder. It uses DigiCert's timestamp service by default (`--tsa` to change). `go test ./cmd/qvault -run ForgedDeed` runs it against a local test timestamp service.
+
 ---
 
 ## Verification

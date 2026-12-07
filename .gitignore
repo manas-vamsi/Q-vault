@@ -21,3 +21,6 @@ __pycache__/
 # Lock output
 qvault-locked/
 qvault-unlocked/
+
+# forged-deed demo output
+qvault-demo-*/
