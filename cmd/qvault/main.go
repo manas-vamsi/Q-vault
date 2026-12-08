@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"crypto/x509"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -19,8 +20,9 @@ import (
 
 const usage = `qvault - quantum-safe document sealing
 
-  qvault keygen [-dir .] [-no-passphrase] [-aws-kms KEY]   create a sealing key pair (passphrase-protected;
-                                                       -aws-kms keeps the ML-DSA-87 half in AWS KMS hardware)
+  qvault keygen [-dir .] [-no-passphrase] [-aws-kms KEY | -gcp-kms KEY_VERSION]
+                                                       create a sealing key pair (passphrase-protected;
+                                                       -aws-kms / -gcp-kms keep the ML-DSA-87 half in a cloud KMS)
   qvault protect-key <qvault.key|lock.key>             add passphrase protection to an existing key
   qvault seal   [-key qvault.key] [-out qvault-proofs] [-trust certs/] [-python python] [-no-pdf-check] -tsa URL
                 [-chain qvault.chain] <folder>
@@ -84,16 +86,23 @@ func keygen(args []string) error {
 	dir := fs.String("dir", ".", "where to write qvault.key and qvault.pub")
 	noPass := fs.Bool("no-passphrase", false, "do not protect qvault.key with a passphrase (not recommended)")
 	awsKey := fs.String("aws-kms", "", "keep the ML-DSA-87 half in AWS KMS: key ID, ARN or alias of an existing ML_DSA_87 signing key")
+	gcpKey := fs.String("gcp-kms", "", "keep the ML-DSA-87 half in Google Cloud KMS: full key version name of an existing PQ_SIGN_ML_DSA_87_EXTERNAL_MU key")
 	fs.Parse(args)
+	if *awsKey != "" && *gcpKey != "" {
+		return errors.New("choose one of -aws-kms and -gcp-kms")
+	}
+	// Reach the KMS before asking for a passphrase, so a wrong key name or
+	// missing permission fails at once.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
 	var k *seal.PrivateKey
 	var err error
-	if *awsKey != "" {
-		// Reach AWS before asking for a passphrase, so a wrong key ID or
-		// missing permission fails at once.
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
+	switch {
+	case *awsKey != "":
 		k, err = newAWSKey(ctx, *awsKey)
-	} else {
+	case *gcpKey != "":
+		k, err = newGCPKey(ctx, *gcpKey)
+	default:
 		k, err = seal.GenerateKey()
 	}
 	if err != nil {

@@ -106,6 +106,23 @@ aws kms create-key --key-spec ML_DSA_87 --key-usage SIGN_VERIFY --region ap-sout
 - Keep `qvault.key` passphrase-protected even with KMS: it holds the SLH-DSA half and the pinned KMS key.
 - Credentials come from the standard AWS chain (environment, SSO or shared profiles, instance or container role).
 
+**Sealing key in Google Cloud KMS (optional):**
+
+The same works with Google Cloud KMS, using a key version with algorithm `PQ_SIGN_ML_DSA_87_EXTERNAL_MU`:
+
+```bash
+gcloud kms keys create sealing --keyring qvault --location asia-south1 \
+  --purpose asymmetric-signing --default-algorithm pq-sign-ml-dsa-87-external-mu --protection-level software
+./qvault keygen -gcp-kms projects/P/locations/asia-south1/keyRings/qvault/cryptoKeys/sealing/cryptoKeyVersions/1
+./qvault seal -tsa http://timestamp.digicert.com ./documents
+```
+
+- Give the full key version name: the key file is pinned to that exact version. `roles/cloudkms.signerVerifier` covers both the one-time public-key fetch and signing.
+- Google offers post-quantum keys at the SOFTWARE protection level only (no HSM yet). The key still never leaves Google, and IAM and Cloud Audit Logs control and record every use.
+- Requests and replies carry CRC32C checksums, which are checked; every signature is also verified against the pinned public key, as with AWS. Lock author signatures need only the ML-DSA-87 half here too, so grant signing access narrowly.
+- Credentials come from Application Default Credentials (`GOOGLE_APPLICATION_CREDENTIALS`, `gcloud auth application-default login`, or the attached service account). `QVAULT_GCP_KMS_ENDPOINT` sets a different https endpoint, such as Private Service Connect.
+- Cloud KMS does have SLH-DSA-SHA2-128s keys, but its API takes no FIPS 205 signing context, while Q-Vault seals bind the context `qvault-seal/v4`. So the SLH-DSA half stays in `qvault.key` for now; moving it needs a new seal format version.
+
 **Lock (secrecy):**
 
 ```bash
@@ -171,7 +188,8 @@ QVAULT_VERIFY=1 go test -run Verif ./internal/seal/ ./internal/lock/   # exhaust
 - [x] Lock: remove access (`qvault revoke`, re-encryption) and author signatures (`lock -sign`, `unlock -author`)
 - [x] Passphrase-protected private keys (Argon2id + AES-256-GCM): `keygen` and `lock-keygen` protect new keys; `protect-key` protects existing ones; scripts can use `QVAULT_PASSPHRASE`
 - [x] Sealing key in AWS KMS (`keygen -aws-kms`): ML-DSA-87 half in FIPS 140-3 Level 3 hardware via the FIPS 204 external-mu interface; provider-neutral, so other key stores plug in the same way
-- [ ] SLH-DSA half in a KMS too (AWS has no SLH-DSA key type yet), Google Cloud KMS, on-premise HSMs (PKCS#11 3.2), Lock keys in a KMS
+- [x] Sealing key in Google Cloud KMS (`keygen -gcp-kms`): ML-DSA-87 external-mu key version, REST API with CRC32C checks
+- [ ] SLH-DSA half in a KMS too (AWS has none; Google's signs only with an empty context, so it needs a new seal format), on-premise HSMs (PKCS#11 3.2), Lock keys in a KMS
 - [ ] Sealed, tamper-proof access logs
 - [ ] Connectors (Google Drive, Microsoft 365, Zoho, and others)
 - [x] Offline browser verifier: one self-contained HTML page (Go compiled to WebAssembly), nothing uploaded
