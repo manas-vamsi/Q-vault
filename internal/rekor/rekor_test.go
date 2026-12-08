@@ -36,7 +36,13 @@ func TestPublishAndVerify(t *testing.T) {
 		{"different log key", nil, head, &otherKey.PublicKey},
 		{"wrong index", func(e *rekor.Entry) { e.Verification.InclusionProof.LogIndex-- }, head, log.Key},
 		{"rewritten root", func(e *rekor.Entry) {
-			e.Verification.InclusionProof.RootHash = "00" + e.Verification.InclusionProof.RootHash[2:]
+			// Flip the first byte (setting it to 00 is a no-op 1 time in 256).
+			r := e.Verification.InclusionProof.RootHash
+			first := "00"
+			if r[:2] == "00" {
+				first = "ff"
+			}
+			e.Verification.InclusionProof.RootHash = first + r[2:]
 		}, head, log.Key},
 		{"backdated time", func(e *rekor.Entry) { e.IntegratedTime -= 86400 }, head, log.Key},
 		{"dropped proof hash", func(e *rekor.Entry) {
