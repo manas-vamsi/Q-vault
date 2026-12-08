@@ -3,7 +3,7 @@ module github.com/manas-vamsi/Q-vault
 go 1.27.4
 
 require (
-	github.com/aws/aws-sdk-go-v2 v1.48.2
+	github.com/aws/aws-sdk-go-v2 v1.49.0
 	github.com/aws/aws-sdk-go-v2/config v1.33.23
 	github.com/aws/aws-sdk-go-v2/service/kms v1.63.2
 	github.com/cloudflare/circl v1.6.5
