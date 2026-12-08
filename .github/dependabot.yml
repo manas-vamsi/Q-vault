@@ -1,0 +1,17 @@
+# Weekly pull requests that update dependencies (Go modules, pyHanko and
+# GitHub Actions). Security fixes are proposed as soon as they are published
+# once Dependabot security updates are switched on in the repo settings.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

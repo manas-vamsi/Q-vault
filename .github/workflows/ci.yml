@@ -1,0 +1,58 @@
+# Runs every test and the vulnerability scan on each push, on pull requests,
+# and every Monday (so newly published vulnerabilities in our dependencies
+# are caught even when no code changed). GitHub emails the account that
+# pushed (or, for the Monday run, the last editor of this file) when a job fails.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "30 3 * * 1" # Monday 09:00 IST
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the PDF checker (pyHanko) into .venv
+        run: |
+          python -m venv .venv
+          if [ -d .venv/Scripts ]; then pip=.venv/Scripts/pip; else pip=.venv/bin/pip; fi
+          "$pip" install -r requirements.txt
+      - run: go vet ./...
+      - name: Tests (race detector on Linux)
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then go test -race -count=1 ./...; else go test -count=1 ./...; fi
+      - name: Browser verifier still builds
+        run: GOOS=js GOARCH=wasm go build -o "$RUNNER_TEMP/verify.wasm" ./cmd/verifywasm
+
+  vulnerabilities:
+    name: Known vulnerabilities (govulncheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: govulncheck (fails only if our code reaches a vulnerable function)
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
