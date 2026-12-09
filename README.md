@@ -179,7 +179,7 @@ export QVAULT_PKCS11_MODULE=/usr/lib/softhsm/libsofthsm2.so   # your HSM vendor'
 - Keys are named by RFC 7512 URIs with `token`, `object` and/or `id` only. The library path comes only from `QVAULT_PKCS11_MODULE`, never from a key file, so a tampered key file can't make qvault load other code; `module-path` and `pin-value` in a URI are refused.
 - qvault asks for the token PIN (or reads `QVAULT_PKCS11_PIN` in scripts) and never stores it. The halves can be mixed: ML-DSA-87 in AWS, Google or an HSM; SLH-DSA in Google, an HSM or the key file.
 - Every signature is checked against the pinned public key, and `keygen` proves the HSM honours the signing context before writing anything.
-- Tested against a fake PKCS#11 library on Windows and Linux; not yet tested against a real HSM. It needs an HSM with PKCS#11 3.2 ML-DSA/SLH-DSA support (for example SoftHSMv2's development version with OpenSSL 3.5).
+- Needs an HSM whose PKCS#11 library supports ML-DSA and SLH-DSA (PKCS#11 3.2). Tested end to end (keygen, seal, verify) on Linux against SoftHSMv2's development version (main, December 2026) built with OpenSSL 3.5; its signatures are checked by independent ML-DSA and SLH-DSA code. Not yet tested with a hardware HSM or a Windows HSM library. `go test ./internal/pkcs11` runs the same checks against your HSM: see `TestRealModule` for the settings.
 
 **Seal format v5:** seals made from December 2026 use format `qvault-seal/v5`. Its SLH-DSA signature has an empty FIPS 205 context, because Cloud KMS takes none; the format name is still the first line of the signed statement, so the signature can't be reused for anything else. ML-DSA-87 keeps the context `qvault-seal/v5`. Proofs in the older `qvault-seal/v4` format still verify, and old and new seals can share one chain.
 
@@ -253,7 +253,7 @@ QVAULT_VERIFY=1 go test -run Verif ./internal/seal/ ./internal/lock/   # exhaust
 - [x] SLH-DSA half in Google Cloud KMS too (`keygen -gcp-kms-slhdsa`), with seal format v5
 - [x] Lock keys in AWS KMS (`lock-keygen -aws-kms-mlkem -aws-kms-p384`): ML-KEM-1024 + P-384
 - [x] On-premise HSMs (PKCS#11 3.2): `keygen -pkcs11` / `-pkcs11-slhdsa`, no cgo
-- [ ] Test every KMS option against the real AWS and Google Cloud, and PKCS#11 against a real HSM
+- [ ] Test every KMS option against the real AWS and Google Cloud, and PKCS#11 against a hardware HSM
 - [ ] Sealed, tamper-proof access logs
 - [ ] Connectors (Google Drive, Microsoft 365, Zoho, and others)
 - [x] Offline browser verifier: one self-contained HTML page (Go compiled to WebAssembly), nothing uploaded
