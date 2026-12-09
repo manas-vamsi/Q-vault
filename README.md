@@ -4,7 +4,7 @@
 
 Q-Vault seals signed documents (contracts, land records, court orders, compliance records) with post-quantum cryptography. You can then prove, years later, that a document existed, that its signature was valid when sealed, and that not one byte has changed. This holds even after quantum computers break RSA and ECDSA.
 
-> **Status:** early development. No release yet. APIs and formats will change.
+> **Status:** early development. APIs and formats may still change.
 
 ---
 
@@ -67,9 +67,33 @@ One post-quantum signature covers a whole batch. So large PQC signatures add alm
 
 ---
 
+## Download
+
+Ready-made programs are on the [Releases page](https://github.com/manas-vamsi/Q-vault/releases): pick the file for your system.
+
+| System | File |
+|---|---|
+| Windows (most PCs) | `qvault_<version>_windows_amd64.zip` |
+| Windows on ARM | `qvault_<version>_windows_arm64.zip` |
+| Mac with Apple chip (M1 and later) | `qvault_<version>_darwin_arm64.tar.gz` |
+| Mac with Intel chip | `qvault_<version>_darwin_amd64.tar.gz` |
+| Linux | `qvault_<version>_linux_amd64.tar.gz` (or `_arm64`) |
+| Any browser, offline | `qvault-verifier.html`: checks proofs without installing anything |
+
+Unpack it and run `qvault version` to check it works. Sealing PDFs also needs Python with pyHanko (see Quick start); everything else needs nothing extra.
+
+**Check your download before you trust it.** Every file is listed with its SHA-256 fingerprint in `SHA256SUMS`, and GitHub records signed proof of which code built it:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing          # Windows PowerShell: Get-FileHash <file>
+gh attestation verify <file> -R manas-vamsi/Q-vault   # proves GitHub built it from this repository
+```
+
+The programs are not yet signed with an Apple or Microsoft certificate, so the first run shows a warning. On Windows choose *More info → Run anyway*; on macOS run `xattr -d com.apple.quarantine qvault` once.
+
 ## Quick start
 
-Requires Go 1.26+ and, for PDF signature checks, Python with pyHanko.
+To build from source instead: Go 1.26+ and, for PDF signature checks, Python with pyHanko.
 
 ```bash
 python -m venv .venv && .venv/Scripts/pip install -r requirements.txt   # Linux/macOS: .venv/bin/pip

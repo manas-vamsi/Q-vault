@@ -1,0 +1,42 @@
+# Publishes a release when a version tag is pushed:
+#   git tag v0.1.0 && git push origin v0.1.0
+# Runs every test first, then builds qvault for Windows, macOS and Linux plus
+# the offline browser verifier, writes SHA256SUMS, and records signed build
+# provenance (anyone can check it: gh attestation verify <file> -R <repo>).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write     # create the release
+      id-token: write     # sign the provenance (Sigstore)
+      attestations: write # store the provenance
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build
+        env:
+          TAG: ${{ github.ref_name }}
+        run: scripts/build-release.sh "$TAG" dist
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --verify-tag --generate-notes --title "Q-Vault $TAG"

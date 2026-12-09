@@ -215,6 +215,15 @@ func TestUsage(t *testing.T) {
 	}
 }
 
+func TestVersion(t *testing.T) {
+	for _, arg := range []string{"version", "-version", "--version"} {
+		out, code := run(t, t.TempDir(), arg)
+		if code != 0 || strings.TrimSpace(out) != "qvault dev" {
+			t.Fatalf("%s: exit %d, %q", arg, code, out)
+		}
+	}
+}
+
 func mkdir(t *testing.T, base, rel string) string {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Join(base, rel), 0o755); err != nil {

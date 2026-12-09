@@ -18,6 +18,9 @@ import (
 	"github.com/manas-vamsi/Q-vault/internal/tsa"
 )
 
+// version is set by release builds: -ldflags "-X main.version=v1.2.3".
+var version = "dev"
+
 const usage = `qvault - quantum-safe document sealing
 
   qvault keygen [-dir .] [-no-passphrase] [-aws-kms KEY | -gcp-kms KEY_VERSION]
@@ -38,6 +41,8 @@ const usage = `qvault - quantum-safe document sealing
   qvault share  [-key lock.key] -to their.pub <file.qvlock>
   qvault revoke [-key lock.key] -keep a.pub[,b.pub] [-sign qvault.key] <file.qvlock|folder>
   (lock also takes -sign qvault.key; unlock takes -author qvault.pub)
+
+  qvault version                                       print the version
 `
 
 func main() {
@@ -71,6 +76,8 @@ func main() {
 		err = revokeCmd(os.Args[2:])
 	case "share":
 		err = shareCmd(os.Args[2:])
+	case "version", "-version", "--version":
+		fmt.Println("qvault", version)
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
