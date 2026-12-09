@@ -4,7 +4,6 @@ package main
 import (
 	"context"
 	"crypto/x509"
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/manas-vamsi/Q-vault/internal/pdfcheck"
+	"github.com/manas-vamsi/Q-vault/internal/pkcs11"
 	"github.com/manas-vamsi/Q-vault/internal/rekor"
 	"github.com/manas-vamsi/Q-vault/internal/seal"
 	"github.com/manas-vamsi/Q-vault/internal/tsa"
@@ -23,10 +23,11 @@ var version = "dev"
 
 const usage = `qvault - quantum-safe document sealing
 
-  qvault keygen [-dir .] [-no-passphrase] [-aws-kms KEY | -gcp-kms KEY_VERSION] [-gcp-kms-slhdsa KEY_VERSION]
+  qvault keygen [-dir .] [-no-passphrase] [-aws-kms KEY | -gcp-kms KEY_VERSION | -pkcs11 URI]
+                [-gcp-kms-slhdsa KEY_VERSION | -pkcs11-slhdsa URI]
                                                        create a sealing key pair (passphrase-protected;
-                                                       -aws-kms / -gcp-kms keep the ML-DSA-87 half in a cloud KMS,
-                                                       -gcp-kms-slhdsa the SLH-DSA half too)
+                                                       -aws-kms / -gcp-kms / -pkcs11 keep the ML-DSA-87 half
+                                                       in a cloud KMS or HSM, -*-slhdsa the SLH-DSA half too)
   qvault protect-key <qvault.key|lock.key>             add passphrase protection to an existing key
   qvault seal   [-key qvault.key] [-out qvault-proofs] [-trust certs/] [-python python] [-no-pdf-check] -tsa URL
                 [-chain qvault.chain] <folder>
@@ -96,13 +97,13 @@ func keygen(args []string) error {
 	noPass := fs.Bool("no-passphrase", false, "do not protect qvault.key with a passphrase (not recommended)")
 	awsKey := fs.String("aws-kms", "", "keep the ML-DSA-87 half in AWS KMS: key ID, ARN or alias of an existing ML_DSA_87 signing key")
 	gcpKey := fs.String("gcp-kms", "", "keep the ML-DSA-87 half in Google Cloud KMS: full key version name of an existing PQ_SIGN_ML_DSA_87_EXTERNAL_MU key")
-	gcpSLH := fs.String("gcp-kms-slhdsa", "", "keep the SLH-DSA half in Google Cloud KMS too: full key version name of an existing PQ_SIGN_SLH_DSA_SHA2_128S key (needs -aws-kms or -gcp-kms)")
+	p11 := fs.String("pkcs11", "", "keep the ML-DSA-87 half in an HSM: pkcs11: URI of an existing ML-DSA-87 key (library from "+pkcs11.ModuleEnv+")")
+	gcpSLH := fs.String("gcp-kms-slhdsa", "", "keep the SLH-DSA half in Google Cloud KMS too: full key version name of an existing PQ_SIGN_SLH_DSA_SHA2_128S key")
+	p11SLH := fs.String("pkcs11-slhdsa", "", "keep the SLH-DSA half in an HSM too: pkcs11: URI of an existing SLH-DSA-SHA2-128s key")
 	fs.Parse(args)
-	if *awsKey != "" && *gcpKey != "" {
-		return errors.New("choose one of -aws-kms and -gcp-kms")
-	}
-	if *gcpSLH != "" && *awsKey == "" && *gcpKey == "" {
-		return errors.New("-gcp-kms-slhdsa needs the ML-DSA-87 half in a KMS too: add -aws-kms or -gcp-kms")
+	halves := remoteHalves{aws: *awsKey, gcp: *gcpKey, p11: *p11, gcpSLH: *gcpSLH, p11SLH: *p11SLH}
+	if err := halves.check(); err != nil {
+		return err
 	}
 	// Reach the KMS before asking for a passphrase, so a wrong key name or
 	// missing permission fails at once.
@@ -110,8 +111,8 @@ func keygen(args []string) error {
 	defer cancel()
 	var k *seal.PrivateKey
 	var err error
-	if *awsKey != "" || *gcpKey != "" {
-		k, err = newRemoteSealKey(ctx, *awsKey, *gcpKey, *gcpSLH)
+	if halves.any() {
+		k, err = newRemoteSealKey(ctx, halves)
 	} else {
 		k, err = seal.GenerateKey()
 	}

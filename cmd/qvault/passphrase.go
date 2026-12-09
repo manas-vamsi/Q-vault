@@ -26,12 +26,17 @@ const passphraseEnv = "QVAULT_PASSPHRASE"
 // readPassphrase gets a passphrase from QVAULT_PASSPHRASE or by asking on
 // the terminal without echo. With confirm (new keys) it asks twice.
 func readPassphrase(prompt string, confirm bool) ([]byte, error) {
-	if v := os.Getenv(passphraseEnv); v != "" {
+	return readSecret(prompt, passphraseEnv, "passphrase", confirm)
+}
+
+// readSecret reads env, or else asks on the terminal without echo.
+func readSecret(prompt, env, what string, confirm bool) ([]byte, error) {
+	if v := os.Getenv(env); v != "" {
 		return []byte(v), nil
 	}
 	fd := int(os.Stdin.Fd())
 	if !term.IsTerminal(fd) {
-		return nil, fmt.Errorf("a passphrase is needed: type it in a terminal, or set %s", passphraseEnv)
+		return nil, fmt.Errorf("a %s is needed: type it in a terminal, or set %s", what, env)
 	}
 	fmt.Fprint(os.Stderr, prompt)
 	p, err := term.ReadPassword(fd)
@@ -47,7 +52,7 @@ func readPassphrase(prompt string, confirm bool) ([]byte, error) {
 			return nil, err
 		}
 		if !bytes.Equal(p, again) {
-			return nil, errors.New("the two passphrases do not match")
+			return nil, fmt.Errorf("the two %ss do not match", what)
 		}
 	}
 	return p, nil

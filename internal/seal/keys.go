@@ -38,7 +38,7 @@ const (
 type PrivateKey struct {
 	mldsa     *mldsa.PrivateKey
 	mldsaPub  *mldsa.PublicKey
-	remote    MuSigner
+	remote    Remote // a MuSigner or ContextSigner
 	ref       RemoteKey
 	slh       slhdsa.PrivateKey
 	slhPub    slhdsa.PublicKey

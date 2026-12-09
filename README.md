@@ -169,6 +169,18 @@ gcloud kms keys create sealing-slh --keyring qvault --location asia-south1 \
 - Anyone with signing access to both keys can make seals, so treat that access like the key itself. Keeping the halves with two providers (AWS + Google) means one provider alone can't.
 - Not yet tested against the real Google Cloud KMS: the code follows Google's documentation, and every signature is verified before use, so a difference shows up as a clear error at `keygen`, never as a bad seal.
 
+**Sealing key in your own HSM (PKCS#11 3.2, optional):** `-pkcs11 URI` keeps the ML-DSA-87 half in an on-premise HSM, and `-pkcs11-slhdsa URI` the SLH-DSA half. The keys must already exist on the token (made with the HSM's own tools). Q-Vault uses the PKCS#11 3.2 mechanisms `CKM_ML_DSA` (with a signing context) and `CKM_SLH_DSA`, so the HSM signs the whole short statement.
+
+```bash
+export QVAULT_PKCS11_MODULE=/usr/lib/softhsm/libsofthsm2.so   # your HSM vendor's PKCS#11 library
+./qvault keygen -pkcs11 "pkcs11:token=qvault;object=seal-mldsa"                 -pkcs11-slhdsa "pkcs11:token=qvault;object=seal-slh"
+```
+
+- Keys are named by RFC 7512 URIs with `token`, `object` and/or `id` only. The library path comes only from `QVAULT_PKCS11_MODULE`, never from a key file, so a tampered key file can't make qvault load other code; `module-path` and `pin-value` in a URI are refused.
+- qvault asks for the token PIN (or reads `QVAULT_PKCS11_PIN` in scripts) and never stores it. The halves can be mixed: ML-DSA-87 in AWS, Google or an HSM; SLH-DSA in Google, an HSM or the key file.
+- Every signature is checked against the pinned public key, and `keygen` proves the HSM honours the signing context before writing anything.
+- Tested against a fake PKCS#11 library on Windows and Linux; not yet tested against a real HSM. It needs an HSM with PKCS#11 3.2 ML-DSA/SLH-DSA support (for example SoftHSMv2's development version with OpenSSL 3.5).
+
 **Seal format v5:** seals made from December 2026 use format `qvault-seal/v5`. Its SLH-DSA signature has an empty FIPS 205 context, because Cloud KMS takes none; the format name is still the first line of the signed statement, so the signature can't be reused for anything else. ML-DSA-87 keeps the context `qvault-seal/v5`. Proofs in the older `qvault-seal/v4` format still verify, and old and new seals can share one chain.
 
 **Lock (secrecy):**
@@ -240,8 +252,8 @@ QVAULT_VERIFY=1 go test -run Verif ./internal/seal/ ./internal/lock/   # exhaust
 - [x] Sealing key in Google Cloud KMS (`keygen -gcp-kms`): ML-DSA-87 external-mu key version, REST API with CRC32C checks
 - [x] SLH-DSA half in Google Cloud KMS too (`keygen -gcp-kms-slhdsa`), with seal format v5
 - [x] Lock keys in AWS KMS (`lock-keygen -aws-kms-mlkem -aws-kms-p384`): ML-KEM-1024 + P-384
-- [ ] On-premise HSMs (PKCS#11 3.2)
-- [ ] Test every KMS option against the real AWS and Google Cloud
+- [x] On-premise HSMs (PKCS#11 3.2): `keygen -pkcs11` / `-pkcs11-slhdsa`, no cgo
+- [ ] Test every KMS option against the real AWS and Google Cloud, and PKCS#11 against a real HSM
 - [ ] Sealed, tamper-proof access logs
 - [ ] Connectors (Google Drive, Microsoft 365, Zoho, and others)
 - [x] Offline browser verifier: one self-contained HTML page (Go compiled to WebAssembly), nothing uploaded

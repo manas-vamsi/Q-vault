@@ -130,7 +130,7 @@ func TestRemoteSLHDSAKeyFile(t *testing.T) {
 		t.Fatalf("key file must name the SLH-DSA key and hold no SLH-DSA private key:\n%s", b)
 	}
 	var asked []RemoteKey
-	connect := func(_ context.Context, ref RemoteKey) (MuSigner, error) {
+	connect := func(_ context.Context, ref RemoteKey) (Remote, error) {
 		asked = append(asked, ref)
 		return f, nil
 	}
@@ -150,7 +150,7 @@ func TestRemoteSLHDSAKeyFile(t *testing.T) {
 	}
 
 	t.Run("provider that cannot hold SLH-DSA", func(t *testing.T) {
-		muOnly := func(context.Context, RemoteKey) (MuSigner, error) { return f.fakeHSM, nil }
+		muOnly := func(context.Context, RemoteKey) (Remote, error) { return f.fakeHSM, nil }
 		if _, err := LoadPrivateKeyWith(context.Background(), path, nil, muOnly); err == nil || !strings.Contains(err.Error(), "cannot hold SLH-DSA") {
 			t.Fatalf("got %v", err)
 		}
@@ -158,7 +158,7 @@ func TestRemoteSLHDSAKeyFile(t *testing.T) {
 	t.Run("a swapped SLH-DSA key is caught at load", func(t *testing.T) {
 		impostor := newFakeSLHKMS(t)
 		impostor.fakeHSM = f.fakeHSM // same ML-DSA half, different SLH-DSA half
-		swap := func(context.Context, RemoteKey) (MuSigner, error) { return impostor, nil }
+		swap := func(context.Context, RemoteKey) (Remote, error) { return impostor, nil }
 		if _, err := LoadPrivateKeyWith(context.Background(), path, nil, swap); err == nil {
 			t.Fatal("loaded a key whose SLH-DSA half was swapped")
 		}

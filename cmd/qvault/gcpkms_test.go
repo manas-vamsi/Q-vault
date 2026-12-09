@@ -122,7 +122,7 @@ func TestGCPKMSBothHalves(t *testing.T) {
 	key, pub := filepath.Join("keys", "qvault.key"), filepath.Join("keys", "qvault.pub")
 	seal := []string{"seal", "-key", key, "-no-pdf-check", "-tsa", tsaSrv.URL, "-tsa-roots", "tsa-roots", "docs"}
 
-	run(false, "needs the ML-DSA-87 half in a KMS too", "keygen", "-gcp-kms-slhdsa", gcpkmstest.SLHKeyName, "-dir", mkdir(t, dir, "nope"))
+	run(false, "needs the ML-DSA-87 half there too", "keygen", "-gcp-kms-slhdsa", gcpkmstest.SLHKeyName, "-dir", mkdir(t, dir, "nope"))
 	out := run(true, "holds no secret", "keygen", "-gcp-kms", gcpkmstest.KeyName, "-gcp-kms-slhdsa", gcpkmstest.SLHKeyName, "-dir", mkdir(t, dir, "keys"))
 	if strings.Contains(out, "NOT passphrase-protected") || !strings.Contains(out, gcpkmstest.SLHKeyName) {
 		t.Fatalf("unexpected keygen output:\n%s", out)
