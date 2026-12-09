@@ -92,3 +92,65 @@ func TestGCPKMSKeyFlow(t *testing.T) {
 		run(false, "choose one", "keygen", "-gcp-kms", gcpkmstest.KeyName, "-aws-kms", "alias/x", "-dir", mkdir(t, dir, "both"))
 	})
 }
+
+// TestGCPKMSBothHalves runs the real qvault binary with BOTH halves of its
+// sealing key in a fake Google Cloud KMS: ML-DSA-87 and SLH-DSA-SHA2-128s.
+func TestGCPKMSBothHalves(t *testing.T) {
+	dir := t.TempDir()
+	kms := gcpkmstest.New(t)
+	tsaSrv := tsatest.New(t)
+	env := kms.Env() // no passphrase: the key file holds no secret
+	run := func(wantOK bool, want string, args ...string) string {
+		t.Helper()
+		out, code := runEnv(t, dir, env, args...)
+		if (code == 0) != wantOK || !strings.Contains(out, want) {
+			t.Fatalf("qvault %v: exit %d, want ok=%v with %q in:\n%s", args, code, wantOK, want, out)
+		}
+		return out
+	}
+	slhSigns := func() int {
+		n := 0
+		for _, r := range kms.Requests() {
+			if r.Method == "POST" && strings.Contains(r.Path, gcpkmstest.SLHKeyName) {
+				n++
+			}
+		}
+		return n
+	}
+	write(t, filepath.Join(dir, "tsa-roots", "root.pem"), string(tsaSrv.RootPEM))
+	write(t, filepath.Join(dir, "docs", "deed.txt"), "sale deed, plot 42")
+	key, pub := filepath.Join("keys", "qvault.key"), filepath.Join("keys", "qvault.pub")
+	seal := []string{"seal", "-key", key, "-no-pdf-check", "-tsa", tsaSrv.URL, "-tsa-roots", "tsa-roots", "docs"}
+
+	run(false, "needs the ML-DSA-87 half in a KMS too", "keygen", "-gcp-kms-slhdsa", gcpkmstest.SLHKeyName, "-dir", mkdir(t, dir, "nope"))
+	out := run(true, "holds no secret", "keygen", "-gcp-kms", gcpkmstest.KeyName, "-gcp-kms-slhdsa", gcpkmstest.SLHKeyName, "-dir", mkdir(t, dir, "keys"))
+	if strings.Contains(out, "NOT passphrase-protected") || !strings.Contains(out, gcpkmstest.SLHKeyName) {
+		t.Fatalf("unexpected keygen output:\n%s", out)
+	}
+	if slhSigns() != 1 {
+		t.Fatalf("keygen must make one SLH-DSA check signature, made %d", slhSigns())
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, key))
+	if strings.Contains(string(b), `"slhdsa":`) || strings.Contains(string(b), `"mldsa87":`) {
+		t.Fatalf("key file holds private key material:\n%s", b)
+	}
+
+	out = run(true, "Sealed 1 files", seal...)
+	if strings.Contains(out, "WARNING") {
+		t.Fatalf("no plain-key warning for a file without secrets:\n%s", out)
+	}
+	if slhSigns() != 3 { // one check at load, one seal
+		t.Fatalf("a seal must cost one SLH-DSA check and one signature, made %d", slhSigns()-1)
+	}
+	run(true, "VALID", "verify", "-pub", pub, "-tsa-roots", "tsa-roots", filepath.Join("docs", "deed.txt"), proofOf(t, dir, "deed.txt"))
+	run(false, "nothing to protect", "protect-key", key)
+
+	t.Run("a KMS that signs with a context is refused", func(t *testing.T) {
+		kms.Misbehave("with context")
+		defer kms.Misbehave("")
+		run(false, "does not verify", seal...)
+	})
+	t.Run("an ML-DSA key given as the SLH-DSA half is refused", func(t *testing.T) {
+		run(false, "PQ_SIGN_SLH_DSA_SHA2_128S", "keygen", "-gcp-kms", gcpkmstest.KeyName, "-gcp-kms-slhdsa", gcpkmstest.KeyName, "-dir", mkdir(t, dir, "bad"))
+	})
+}

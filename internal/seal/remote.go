@@ -20,7 +20,15 @@ type MuSigner interface {
 	SignMu(ctx context.Context, mu []byte) ([]byte, error)
 }
 
-// RemoteKey names an ML-DSA-87 key held by a provider.
+// MessageSigner signs whole messages with a pure SLH-DSA key (empty
+// context) that stays inside a KMS or HSM. Google Cloud KMS offers this
+// for SLH-DSA-SHA2-128s. The provider's signer for an SLH-DSA key must
+// implement it as well as MuSigner, since one Connector opens both halves.
+type MessageSigner interface {
+	SignMessage(ctx context.Context, msg []byte) ([]byte, error)
+}
+
+// RemoteKey names a key held by a provider.
 type RemoteKey struct {
 	Provider string `json:"provider"` // e.g. "aws-kms"
 	KeyID    string `json:"key_id"`
@@ -34,20 +42,30 @@ type Connector func(ctx context.Context, ref RemoteKey) (MuSigner, error)
 // so a check signature can't be passed off as either.
 const keyCheckContext = "qvault-key-check/v1"
 
+// keyCheckMessage is what remote SLH-DSA halves sign to prove they hold the
+// key. SLH-DSA seals have an empty context, so the check is told apart from
+// a seal statement by its first line instead.
+const keyCheckMessage = keyCheckContext + "\nQ-Vault key check"
+
 // NewRemoteKey builds a sealing key whose ML-DSA-87 half is held by signer
 // (mldsaPub is its public key) and whose SLH-DSA half is generated here.
 // It makes one check signature to prove signer really holds that key.
-// ponytail: SLH-DSA stays local because AWS KMS has no SLH-DSA key type yet;
-// move it behind a second signer when a provider offers one.
 func NewRemoteKey(ctx context.Context, ref RemoteKey, mldsaPub []byte, signer MuSigner) (*PrivateKey, error) {
 	_, slh, err := slhdsa.GenerateKey(rand.Reader, slhParam)
 	if err != nil {
 		return nil, fmt.Errorf("generate SLH-DSA key: %w", err)
 	}
-	return remoteKey(ctx, ref, mldsaPub, signer, slh)
+	k, err := remoteKey(ctx, ref, mldsaPub, signer)
+	if err != nil {
+		return nil, err
+	}
+	k.slh, k.slhPub = slh, slh.PublicKey()
+	return k, nil
 }
 
-func remoteKey(ctx context.Context, ref RemoteKey, mldsaPub []byte, signer MuSigner, slh slhdsa.PrivateKey) (*PrivateKey, error) {
+// remoteKey builds the ML-DSA-87 part of a key held by signer and checks it;
+// the caller adds the SLH-DSA half.
+func remoteKey(ctx context.Context, ref RemoteKey, mldsaPub []byte, signer MuSigner) (*PrivateKey, error) {
 	if ref.Provider == "" || ref.KeyID == "" || signer == nil {
 		return nil, errors.New("remote key needs a provider, a key ID and a signer")
 	}
@@ -55,11 +73,50 @@ func remoteKey(ctx context.Context, ref RemoteKey, mldsaPub []byte, signer MuSig
 	if err != nil {
 		return nil, fmt.Errorf("remote key's ML-DSA-87 public key: %w", err)
 	}
-	k := &PrivateKey{mldsaPub: pub, remote: signer, ref: ref, slh: slh}
+	k := &PrivateKey{mldsaPub: pub, remote: signer, ref: ref}
 	if _, err := k.signMLDSA(ctx, []byte("Q-Vault key check"), keyCheckContext); err != nil {
 		return nil, fmt.Errorf("%s key %s: %w", ref.Provider, ref.KeyID, err)
 	}
 	return k, nil
+}
+
+// NewRemoteKeySLHDSA builds a sealing key whose two halves are both held
+// remotely: ML-DSA-87 by signer, SLH-DSA (public key slhPub) by slhSigner.
+// Each half makes one check signature.
+func NewRemoteKeySLHDSA(ctx context.Context, ref RemoteKey, mldsaPub []byte, signer MuSigner, slhRef RemoteKey, slhPub []byte, slhSigner MessageSigner) (*PrivateKey, error) {
+	if slhRef.Provider == "" || slhRef.KeyID == "" || slhSigner == nil {
+		return nil, errors.New("remote SLH-DSA key needs a provider, a key ID and a signer")
+	}
+	pub := slhdsa.PublicKey{ID: slhParam}
+	if err := pub.UnmarshalBinary(slhPub); err != nil {
+		return nil, fmt.Errorf("remote key's SLH-DSA public key is not %s: %w", slhParam, err)
+	}
+	k, err := remoteKey(ctx, ref, mldsaPub, signer)
+	if err != nil {
+		return nil, err
+	}
+	k.slhPub, k.slhRemote, k.slhRef = pub, slhSigner, slhRef
+	if _, err := k.signSLHDSA(ctx, []byte(keyCheckMessage)); err != nil {
+		return nil, fmt.Errorf("%s key %s: %w", slhRef.Provider, slhRef.KeyID, err)
+	}
+	return k, nil
+}
+
+// signSLHDSA returns a pure SLH-DSA signature of msg with an empty context
+// (seal format v5), made locally or by the remote signer. A remote
+// signature must verify under the pinned public key before it is used.
+func (k *PrivateKey) signSLHDSA(ctx context.Context, msg []byte) ([]byte, error) {
+	if k.slhRemote == nil {
+		return slhdsa.SignRandomized(&k.slh, rand.Reader, slhdsa.NewMessage(msg), nil)
+	}
+	sig, err := k.slhRemote.SignMessage(ctx, msg)
+	if err != nil {
+		return nil, fmt.Errorf("remote signing failed: %w", err)
+	}
+	if !slhdsa.Verify(&k.slhPub, slhdsa.NewMessage(msg), sig, nil) {
+		return nil, errors.New("the remote SLH-DSA key returned a signature that does not verify under this key's public key (wrong key, or the reply was altered)")
+	}
+	return sig, nil
 }
 
 // signMLDSA returns a pure ML-DSA-87 signature of msg under sigContext, made

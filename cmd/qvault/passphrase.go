@@ -71,7 +71,7 @@ func newKeyPassphrase(noPassphrase bool) ([]byte, error) {
 // warnIfPlain says so when a private key file is not passphrase-protected:
 // someone could have swapped in their own unprotected key.
 func warnIfPlain(path string) {
-	if b, err := os.ReadFile(path); err == nil && !keyfile.IsEncrypted(b) && !lock.IsRemoteKeyFile(b) {
+	if b, err := os.ReadFile(path); err == nil && !keyfile.IsEncrypted(b) && !lock.IsRemoteKeyFile(b) && !seal.HoldsNoSecret(b) {
 		fmt.Fprintf(os.Stderr, "WARNING: %s is not passphrase-protected (run: qvault protect-key %s)\n", path, path)
 	}
 }
@@ -133,7 +133,7 @@ func protectKeyCmd(args []string) error {
 	if keyfile.IsEncrypted(b) {
 		return fmt.Errorf("%s is already passphrase-protected", path)
 	}
-	if lock.IsRemoteKeyFile(b) {
+	if lock.IsRemoteKeyFile(b) || seal.HoldsNoSecret(b) {
 		return fmt.Errorf("%s holds no secret (its private halves live in a KMS), so there is nothing to protect", path)
 	}
 	var kf struct {

@@ -24,25 +24,38 @@ func connectRemote(ctx context.Context, ref seal.RemoteKey) (seal.MuSigner, erro
 	return nil, fmt.Errorf("this version of qvault does not support key provider %q", ref.Provider)
 }
 
-// newAWSKey builds a sealing key whose ML-DSA-87 half is an existing AWS
-// KMS key (key ID, ARN or alias). The KMS key must already exist, so its
-// policy, region and audit logging stay under the customer's control.
-func newAWSKey(ctx context.Context, keyID string) (*seal.PrivateKey, error) {
-	s, err := awskms.Open(ctx, keyID)
+// newRemoteSealKey builds a sealing key whose ML-DSA-87 half is an existing
+// AWS KMS key (awsKey: key ID, ARN or alias) or Google Cloud KMS key
+// version (gcpKey, PQ_SIGN_ML_DSA_87_EXTERNAL_MU). Its SLH-DSA half is an
+// existing Google Cloud KMS key version (gcpSLH, PQ_SIGN_SLH_DSA_SHA2_128S),
+// or else generated into the key file. The KMS keys must already exist, so
+// their policy, region and audit logging stay under the customer's control.
+func newRemoteSealKey(ctx context.Context, awsKey, gcpKey, gcpSLH string) (*seal.PrivateKey, error) {
+	var ref seal.RemoteKey
+	var pub []byte
+	var signer seal.MuSigner
+	switch {
+	case awsKey != "":
+		s, err := awskms.Open(ctx, awsKey)
+		if err != nil {
+			return nil, err
+		}
+		ref, pub, signer = seal.RemoteKey{Provider: awskms.Provider, KeyID: s.KeyARN()}, s.PublicKey(), s
+	case gcpKey != "":
+		s, err := gcpkms.Open(ctx, gcpKey)
+		if err != nil {
+			return nil, err
+		}
+		ref, pub, signer = seal.RemoteKey{Provider: gcpkms.Provider, KeyID: s.KeyName()}, s.PublicKey(), s
+	}
+	if gcpSLH == "" {
+		return seal.NewRemoteKey(ctx, ref, pub, signer)
+	}
+	s, err := gcpkms.OpenSLHDSA(ctx, gcpSLH)
 	if err != nil {
 		return nil, err
 	}
-	return seal.NewRemoteKey(ctx, seal.RemoteKey{Provider: awskms.Provider, KeyID: s.KeyARN()}, s.PublicKey(), s)
-}
-
-// newGCPKey builds a sealing key whose ML-DSA-87 half is an existing Google
-// Cloud KMS key version (algorithm PQ_SIGN_ML_DSA_87_EXTERNAL_MU).
-func newGCPKey(ctx context.Context, name string) (*seal.PrivateKey, error) {
-	s, err := gcpkms.Open(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	return seal.NewRemoteKey(ctx, seal.RemoteKey{Provider: gcpkms.Provider, KeyID: s.KeyName()}, s.PublicKey(), s)
+	return seal.NewRemoteKeySLHDSA(ctx, ref, pub, signer, seal.RemoteKey{Provider: gcpkms.Provider, KeyID: s.KeyName()}, s.PublicKey(), s)
 }
 
 // connectRemoteLock opens a Lock key whose halves live in a KMS or HSM.

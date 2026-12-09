@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/mldsa"
-	"crypto/rand"
 	"crypto/sha512"
 	"crypto/x509"
 	"encoding/hex"
@@ -34,8 +33,14 @@ import (
 )
 
 const (
-	// Context is bound into both signatures so they can't be reused elsewhere.
-	Context = "qvault-seal/v4"
+	// Context names the seal format. It is the first line of the signed
+	// statement, and the ML-DSA-87 signing context. In v5 the SLH-DSA
+	// signature has an empty context, so a KMS without signing contexts
+	// (Google Cloud KMS) can hold that half; the statement's first line
+	// still binds it to Q-Vault seals.
+	Context = "qvault-seal/v5"
+	// contextV4 seals (before Dec 2026) used Context for both signatures.
+	contextV4 = "qvault-seal/v4"
 	// ProofExt is the extension of proof files: DER RFC 4998 Evidence Records.
 	ProofExt      = ".ers"
 	payloadFormat = "qvault-ers/v1"
@@ -46,6 +51,7 @@ const (
 // outside Time-Stamp Authority. SealedAt is the sealer's own clock. Seq and
 // Prev chain each batch to the one before it (Prev = previous Hash).
 type Seal struct {
+	Format    string `json:"format,omitempty"` // Context; empty in v4 seals
 	Seq       uint64 `json:"seq"`
 	Prev      []byte `json:"prev,omitempty"`
 	Root      []byte `json:"root"`
@@ -111,6 +117,14 @@ type Sealed struct {
 	Validation *pdfcheck.Result
 }
 
+// version is the seal's format: Context, or contextV4 for older seals.
+func (s *Seal) version() string {
+	if s.Format == "" {
+		return contextV4
+	}
+	return s.Format
+}
+
 func (s *Seal) statement() []byte {
 	token := "none"
 	if len(s.TSAToken) > 0 {
@@ -121,7 +135,7 @@ func (s *Seal) statement() []byte {
 		prev = fmt.Sprintf("%x", s.Prev)
 	}
 	return []byte(fmt.Sprintf("%s\n%d\n%s\n%x\n%d\n%s\n%s\n",
-		Context, s.Seq, prev, s.Root, s.Leaves, s.SealedAt, token))
+		s.version(), s.Seq, prev, s.Root, s.Leaves, s.SealedAt, token))
 }
 
 // Hash identifies a seal; the next seal in the chain stores it as Prev.
@@ -140,7 +154,7 @@ func SealDigests(ctx context.Context, k *PrivateKey, groups [][][]byte, now time
 	if err != nil {
 		return Seal{}, nil, err
 	}
-	s := Seal{Seq: seq, Prev: prev, Root: root, Leaves: len(groups), SealedAt: now.UTC().Format(time.RFC3339), SLHParam: k.slh.ID.String()}
+	s := Seal{Format: Context, Seq: seq, Prev: prev, Root: root, Leaves: len(groups), SealedAt: now.UTC().Format(time.RFC3339), SLHParam: k.slhPub.ID.String()}
 	if s.TSAToken, err = stamper.Stamp(ctx, root); err != nil {
 		return Seal{}, nil, fmt.Errorf("trusted timestamp: %w", err)
 	}
@@ -148,7 +162,7 @@ func SealDigests(ctx context.Context, k *PrivateKey, groups [][][]byte, now time
 	if s.MLDSA87, err = k.signMLDSA(ctx, msg, Context); err != nil {
 		return Seal{}, nil, fmt.Errorf("ML-DSA sign: %w", err)
 	}
-	if s.SLHDSASig, err = slhdsa.SignRandomized(&k.slh, rand.Reader, slhdsa.NewMessage(msg), []byte(Context)); err != nil {
+	if s.SLHDSASig, err = k.signSLHDSA(ctx, msg); err != nil {
 		return Seal{}, nil, fmt.Errorf("SLH-DSA sign: %w", err)
 	}
 	return s, rhts, nil
@@ -484,11 +498,19 @@ func verifySeal(pub *PublicKey, s *Seal) error {
 	if s.SLHParam != pub.slh.ID.String() {
 		return fmt.Errorf("seal uses %s, public key is %s", s.SLHParam, pub.slh.ID)
 	}
+	var slhContext []byte
+	switch s.version() {
+	case Context: // v5: empty SLH-DSA context
+	case contextV4:
+		slhContext = []byte(contextV4)
+	default:
+		return fmt.Errorf("unknown seal format %q (made by a newer Q-Vault?)", s.Format)
+	}
 	msg := s.statement()
-	if err := mldsa.Verify(pub.mldsa, msg, s.MLDSA87, &mldsa.Options{Context: Context}); err != nil {
+	if err := mldsa.Verify(pub.mldsa, msg, s.MLDSA87, &mldsa.Options{Context: s.version()}); err != nil {
 		return fmt.Errorf("ML-DSA signature invalid: %w", err)
 	}
-	if !slhdsa.Verify(&pub.slh, slhdsa.NewMessage(msg), s.SLHDSASig, []byte(Context)) {
+	if !slhdsa.Verify(&pub.slh, slhdsa.NewMessage(msg), s.SLHDSASig, slhContext) {
 		return errors.New("SLH-DSA signature invalid")
 	}
 	return nil

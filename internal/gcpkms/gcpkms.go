@@ -1,6 +1,8 @@
-// Package gcpkms signs with an ML-DSA-87 key held in Google Cloud KMS
-// (algorithm PQ_SIGN_ML_DSA_87_EXTERNAL_MU). Q-Vault sends only μ, the
-// 64-byte message representative of FIPS 204, never documents or hashes.
+// Package gcpkms signs with keys held in Google Cloud KMS: an ML-DSA-87 key
+// (algorithm PQ_SIGN_ML_DSA_87_EXTERNAL_MU), to which Q-Vault sends only μ,
+// the 64-byte message representative of FIPS 204; and an SLH-DSA-SHA2-128s
+// key (PQ_SIGN_SLH_DSA_SHA2_128S), to which it sends the short seal
+// statement (seal format v5). Never documents.
 //
 // It talks to the Cloud KMS REST API directly. Credentials come from
 // Application Default Credentials: GOOGLE_APPLICATION_CREDENTIALS, gcloud's
@@ -32,6 +34,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cloudflare/circl/sign/slhdsa"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
@@ -39,8 +42,12 @@ import (
 // Provider is the name stored in Q-Vault key files for Cloud KMS keys.
 const Provider = "gcp-kms"
 
-// Algorithm is the only Cloud KMS key algorithm Q-Vault accepts.
+// Algorithm is the Cloud KMS algorithm of an ML-DSA-87 half.
 const Algorithm = "PQ_SIGN_ML_DSA_87_EXTERNAL_MU"
+
+// SLHAlgorithm is the Cloud KMS algorithm of an SLH-DSA half. Pure
+// SLH-DSA, not the pre-hash (HASH_...) variant.
+const SLHAlgorithm = "PQ_SIGN_SLH_DSA_SHA2_128S"
 
 // EndpointEnv overrides the API endpoint, e.g. for a Private Service Connect
 // endpoint. It must be https, except on the loopback address (tests).
@@ -64,7 +71,8 @@ var versionName = regexp.MustCompile(`^projects/(?:[a-z][a-z0-9.-]*:)?[a-z][a-z0
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
-// Signer signs with one ML-DSA-87 key version in Cloud KMS.
+// Signer signs with one key version in Cloud KMS: SignMu for an ML-DSA-87
+// key, SignMessage for an SLH-DSA key.
 type Signer struct {
 	hc   *http.Client
 	base string
@@ -100,6 +108,21 @@ func Connect(ctx context.Context, name string) (*Signer, error) {
 // external-mu key and fetches its public key. Used once, when a key file
 // is created.
 func Open(ctx context.Context, name string) (*Signer, error) {
+	return open(ctx, name, Algorithm, "ML-DSA-87", func(pub []byte) error {
+		_, err := mldsa.NewPublicKey(mldsa.MLDSA87(), pub)
+		return err
+	})
+}
+
+// OpenSLHDSA is Open for an SLH-DSA-SHA2-128s key version.
+func OpenSLHDSA(ctx context.Context, name string) (*Signer, error) {
+	return open(ctx, name, SLHAlgorithm, "SLH-DSA-SHA2-128s", func(pub []byte) error {
+		k := slhdsa.PublicKey{ID: slhdsa.SHA2_128s}
+		return k.UnmarshalBinary(pub)
+	})
+}
+
+func open(ctx context.Context, name, algorithm, keyType string, checkPub func([]byte) error) (*Signer, error) {
 	s, err := Connect(ctx, name)
 	if err != nil {
 		return nil, err
@@ -115,8 +138,8 @@ func Open(ctx context.Context, name string) (*Signer, error) {
 	if err := s.call(ctx, http.MethodGet, "/publicKey?publicKeyFormat=NIST_PQC", nil, &out); err != nil {
 		return nil, err
 	}
-	if out.Algorithm != Algorithm {
-		return nil, fmt.Errorf("Cloud KMS key %s has algorithm %s; Q-Vault needs %s", s.name, out.Algorithm, Algorithm)
+	if out.Algorithm != algorithm {
+		return nil, fmt.Errorf("Cloud KMS key %s has algorithm %s; Q-Vault needs %s", s.name, out.Algorithm, algorithm)
 	}
 	if out.Name != s.name {
 		return nil, fmt.Errorf("Cloud KMS answered for key %q, not %q", out.Name, s.name)
@@ -124,8 +147,8 @@ func Open(ctx context.Context, name string) (*Signer, error) {
 	if !crcMatches(out.PublicKey.Data, out.PublicKey.CRC32C) {
 		return nil, errors.New("Cloud KMS public key failed its checksum (damaged in transit); try again")
 	}
-	if _, err := mldsa.NewPublicKey(mldsa.MLDSA87(), out.PublicKey.Data); err != nil {
-		return nil, fmt.Errorf("Cloud KMS key %s: public key is not ML-DSA-87: %w", s.name, err)
+	if err := checkPub(out.PublicKey.Data); err != nil {
+		return nil, fmt.Errorf("Cloud KMS key %s: public key is not %s: %w", s.name, keyType, err)
 	}
 	s.pub = out.PublicKey.Data
 	return s, nil
@@ -134,7 +157,7 @@ func Open(ctx context.Context, name string) (*Signer, error) {
 // KeyName is the key version this signer is pinned to.
 func (s *Signer) KeyName() string { return s.name }
 
-// PublicKey is the raw ML-DSA-87 public key (set by Open only).
+// PublicKey is the raw public key (set by Open and OpenSLHDSA only).
 func (s *Signer) PublicKey() []byte { return s.pub }
 
 // SignMu asks Cloud KMS for an ML-DSA-87 signature over the 64-byte μ.
@@ -144,27 +167,62 @@ func (s *Signer) SignMu(ctx context.Context, mu []byte) ([]byte, error) {
 	if len(mu) != 64 {
 		return nil, fmt.Errorf("gcpkms: mu must be 64 bytes, got %d", len(mu))
 	}
-	req := map[string]any{
+	r, err := s.sign(ctx, map[string]any{
 		"digest":       map[string][]byte{"externalMu": mu},
-		"digestCrc32c": strconv.FormatUint(uint64(crc32.Checksum(mu, castagnoli)), 10),
-	}
-	var out struct {
-		Name     string `json:"name"`
-		Sig      []byte `json:"signature"`
-		SigCRC   string `json:"signatureCrc32c"`
-		Verified bool   `json:"verifiedDigestCrc32c"`
-	}
-	if err := s.call(ctx, http.MethodPost, ":asymmetricSign", req, &out); err != nil {
+		"digestCrc32c": crc(mu),
+	})
+	if err != nil {
 		return nil, err
 	}
-	if !out.Verified || !crcMatches(out.Sig, out.SigCRC) {
+	return r.check(s.name, r.VerifiedDigest)
+}
+
+// maxMessage is Cloud KMS's limit on data sent for signing.
+const maxMessage = 64 << 10
+
+// SignMessage asks Cloud KMS for a pure SLH-DSA signature over msg (empty
+// context). Q-Vault sends only its short seal statement.
+func (s *Signer) SignMessage(ctx context.Context, msg []byte) ([]byte, error) {
+	if len(msg) == 0 || len(msg) > maxMessage {
+		return nil, fmt.Errorf("gcpkms: message must be 1 to %d bytes, got %d", maxMessage, len(msg))
+	}
+	r, err := s.sign(ctx, map[string]any{"data": msg, "dataCrc32c": crc(msg)})
+	if err != nil {
+		return nil, err
+	}
+	return r.check(s.name, r.VerifiedData)
+}
+
+// signReply is an asymmetricSign reply.
+type signReply struct {
+	Name           string `json:"name"`
+	Sig            []byte `json:"signature"`
+	SigCRC         string `json:"signatureCrc32c"`
+	VerifiedDigest bool   `json:"verifiedDigestCrc32c"`
+	VerifiedData   bool   `json:"verifiedDataCrc32c"`
+}
+
+func (s *Signer) sign(ctx context.Context, req map[string]any) (signReply, error) {
+	var r signReply
+	err := s.call(ctx, http.MethodPost, ":asymmetricSign", req, &r)
+	return r, err
+}
+
+// check returns the signature if Cloud KMS confirmed the request's
+// checksum (verified), the signature matches its checksum, and the key
+// that signed is name.
+func (r signReply) check(name string, verified bool) ([]byte, error) {
+	if !verified || !crcMatches(r.Sig, r.SigCRC) {
 		return nil, errors.New("Cloud KMS sign request or reply failed its checksum (damaged in transit); try again")
 	}
-	if out.Name != s.name {
-		return nil, fmt.Errorf("Cloud KMS signed with key %q, not %q", out.Name, s.name)
+	if r.Name != name {
+		return nil, fmt.Errorf("Cloud KMS signed with key %q, not %q", r.Name, name)
 	}
-	return out.Sig, nil
+	return r.Sig, nil
 }
+
+// crc is a CRC32C as Cloud KMS wants it: a decimal string (int64 in JSON).
+func crc(b []byte) string { return strconv.FormatUint(uint64(crc32.Checksum(b, castagnoli)), 10) }
 
 // call sends one request about s.name and decodes the JSON reply into out.
 func (s *Signer) call(ctx context.Context, method, suffix string, in, out any) error {

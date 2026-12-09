@@ -23,9 +23,10 @@ var version = "dev"
 
 const usage = `qvault - quantum-safe document sealing
 
-  qvault keygen [-dir .] [-no-passphrase] [-aws-kms KEY | -gcp-kms KEY_VERSION]
+  qvault keygen [-dir .] [-no-passphrase] [-aws-kms KEY | -gcp-kms KEY_VERSION] [-gcp-kms-slhdsa KEY_VERSION]
                                                        create a sealing key pair (passphrase-protected;
-                                                       -aws-kms / -gcp-kms keep the ML-DSA-87 half in a cloud KMS)
+                                                       -aws-kms / -gcp-kms keep the ML-DSA-87 half in a cloud KMS,
+                                                       -gcp-kms-slhdsa the SLH-DSA half too)
   qvault protect-key <qvault.key|lock.key>             add passphrase protection to an existing key
   qvault seal   [-key qvault.key] [-out qvault-proofs] [-trust certs/] [-python python] [-no-pdf-check] -tsa URL
                 [-chain qvault.chain] <folder>
@@ -95,9 +96,13 @@ func keygen(args []string) error {
 	noPass := fs.Bool("no-passphrase", false, "do not protect qvault.key with a passphrase (not recommended)")
 	awsKey := fs.String("aws-kms", "", "keep the ML-DSA-87 half in AWS KMS: key ID, ARN or alias of an existing ML_DSA_87 signing key")
 	gcpKey := fs.String("gcp-kms", "", "keep the ML-DSA-87 half in Google Cloud KMS: full key version name of an existing PQ_SIGN_ML_DSA_87_EXTERNAL_MU key")
+	gcpSLH := fs.String("gcp-kms-slhdsa", "", "keep the SLH-DSA half in Google Cloud KMS too: full key version name of an existing PQ_SIGN_SLH_DSA_SHA2_128S key (needs -aws-kms or -gcp-kms)")
 	fs.Parse(args)
 	if *awsKey != "" && *gcpKey != "" {
 		return errors.New("choose one of -aws-kms and -gcp-kms")
+	}
+	if *gcpSLH != "" && *awsKey == "" && *gcpKey == "" {
+		return errors.New("-gcp-kms-slhdsa needs the ML-DSA-87 half in a KMS too: add -aws-kms or -gcp-kms")
 	}
 	// Reach the KMS before asking for a passphrase, so a wrong key name or
 	// missing permission fails at once.
@@ -105,20 +110,19 @@ func keygen(args []string) error {
 	defer cancel()
 	var k *seal.PrivateKey
 	var err error
-	switch {
-	case *awsKey != "":
-		k, err = newAWSKey(ctx, *awsKey)
-	case *gcpKey != "":
-		k, err = newGCPKey(ctx, *gcpKey)
-	default:
+	if *awsKey != "" || *gcpKey != "" {
+		k, err = newRemoteSealKey(ctx, *awsKey, *gcpKey, *gcpSLH)
+	} else {
 		k, err = seal.GenerateKey()
 	}
 	if err != nil {
 		return err
 	}
-	pass, err := newKeyPassphrase(*noPass)
-	if err != nil {
-		return err
+	var pass []byte
+	if _, slhRemote := k.SLHDSARemote(); !slhRemote { // otherwise the file holds no secret
+		if pass, err = newKeyPassphrase(*noPass); err != nil {
+			return err
+		}
 	}
 	if err := seal.WriteKeyPairProtected(*dir, k, pass); err != nil {
 		return err
@@ -129,7 +133,11 @@ func keygen(args []string) error {
 		k.Public().KeyID(), seal.PubKeyFile)
 	if ref, ok := k.Remote(); ok {
 		fmt.Printf("ML-DSA-87 half: %s key %s (it never leaves the provider).\n", ref.Provider, ref.KeyID)
-		fmt.Printf("SLH-DSA half: inside %s. A seal needs both, so neither half alone can forge one.\n", seal.PrivKeyFile)
+		if slh, ok := k.SLHDSARemote(); ok {
+			fmt.Printf("SLH-DSA half: %s key %s (it never leaves the provider). %s holds no secret, only these names.\n", slh.Provider, slh.KeyID, seal.PrivKeyFile)
+		} else {
+			fmt.Printf("SLH-DSA half: inside %s. A seal needs both, so neither half alone can forge one.\n", seal.PrivKeyFile)
+		}
 	}
 	return nil
 }
