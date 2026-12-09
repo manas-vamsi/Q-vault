@@ -71,7 +71,7 @@ func newKeyPassphrase(noPassphrase bool) ([]byte, error) {
 // warnIfPlain says so when a private key file is not passphrase-protected:
 // someone could have swapped in their own unprotected key.
 func warnIfPlain(path string) {
-	if b, err := os.ReadFile(path); err == nil && !keyfile.IsEncrypted(b) {
+	if b, err := os.ReadFile(path); err == nil && !keyfile.IsEncrypted(b) && !lock.IsRemoteKeyFile(b) {
 		fmt.Fprintf(os.Stderr, "WARNING: %s is not passphrase-protected (run: qvault protect-key %s)\n", path, path)
 	}
 }
@@ -97,7 +97,7 @@ func loadSealPrivate(path string) (*seal.PrivateKey, error) {
 
 // loadLockPrivate loads a Lock key, asking for its passphrase if needed.
 func loadLockPrivate(path string) (hpke.PrivateKey, error) {
-	k, err := lock.LoadPrivateKey(path)
+	k, err := lock.LoadPrivateKeyWith(path, nil, connectRemoteLock)
 	if err == nil {
 		warnIfPlain(path)
 	}
@@ -108,7 +108,7 @@ func loadLockPrivate(path string) (hpke.PrivateKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	return lock.LoadPrivateKeyWithPassphrase(path, p)
+	return lock.LoadPrivateKeyWith(path, p, connectRemoteLock)
 }
 
 // protectKeyCmd adds passphrase protection to an existing private key file.
@@ -132,6 +132,9 @@ func protectKeyCmd(args []string) error {
 	}
 	if keyfile.IsEncrypted(b) {
 		return fmt.Errorf("%s is already passphrase-protected", path)
+	}
+	if lock.IsRemoteKeyFile(b) {
+		return fmt.Errorf("%s holds no secret (its private halves live in a KMS), so there is nothing to protect", path)
 	}
 	var kf struct {
 		Format string `json:"format"`

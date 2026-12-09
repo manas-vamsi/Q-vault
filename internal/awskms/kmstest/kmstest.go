@@ -1,13 +1,19 @@
 // Package kmstest runs a fake AWS KMS endpoint for tests. It speaks the real
 // wire protocol (AWS JSON 1.1), so tests drive it through the genuine AWS
-// SDK client, and it holds one ML-DSA-87 key that signs external-mu requests
-// like KMS does. It can be told to misbehave.
+// SDK client. It holds one ML-DSA-87 key that signs external-mu requests,
+// and the two halves of a Lock key: an ML-KEM-1024 key (Decapsulate) and a
+// P-384 key (DeriveSharedSecret), like KMS. It can be told to misbehave.
 package kmstest
 
 import (
 	"crypto"
+	"crypto/ecdh"
+	"crypto/ecdsa"
 	"crypto/mldsa"
+	"crypto/mlkem"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -22,7 +28,7 @@ import (
 
 // Request is one call the fake received.
 type Request struct {
-	Operation     string // "Sign" or "GetPublicKey"
+	Operation     string // "Sign", "GetPublicKey", "Decapsulate", "DeriveSharedSecret"
 	Authorization string // the SigV4 header, which names the region
 	Body          map[string]any
 }
@@ -33,13 +39,18 @@ type Server struct {
 	KeyARN string
 	Pub    []byte // raw ML-DSA-87 public key
 
+	// The Lock key's two halves.
+	MLKEMKeyARN string
+	ECDHKeyARN  string
+
 	mu       sync.Mutex
 	sk       *mldsa.PrivateKey
+	dk       *mlkem.DecapsulationKey1024
+	ek       *ecdh.PrivateKey
 	requests []Request
-	keySpec  string
-	keyUsage string
-	failWith string // AWS error type returned by every call
-	mode     string // "", "other key", "garbage key"
+	describe map[string][2]string // key ARN -> key spec, key usage
+	failWith string               // AWS error type returned by every call
+	mode     string               // "", "other key", "garbage key", "alias id"
 }
 
 // New starts a fake KMS that is stopped when the test ends.
@@ -49,12 +60,27 @@ func New(t *testing.T) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
+	dk, err := mlkem.GenerateKey1024()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ek, err := ecdh.P384().GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	s := &Server{
-		KeyARN:   "arn:aws:kms:ap-south-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
-		Pub:      sk.PublicKey().Bytes(),
-		sk:       sk,
-		keySpec:  "ML_DSA_87",
-		keyUsage: "SIGN_VERIFY",
+		KeyARN:      "arn:aws:kms:ap-south-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+		MLKEMKeyARN: "arn:aws:kms:ap-south-1:111122223333:key/2234abcd-12ab-34cd-56ef-1234567890ab",
+		ECDHKeyARN:  "arn:aws:kms:ap-south-1:111122223333:key/3234abcd-12ab-34cd-56ef-1234567890ab",
+		Pub:         sk.PublicKey().Bytes(),
+		sk:          sk,
+		dk:          dk,
+		ek:          ek,
+	}
+	s.describe = map[string][2]string{
+		s.KeyARN:      {"ML_DSA_87", "SIGN_VERIFY"},
+		s.MLKEMKeyARN: {"ML_KEM_1024", "ENCAPSULATE_DECAPSULATE"},
+		s.ECDHKeyARN:  {"ECC_NIST_P384", "KEY_AGREEMENT"},
 	}
 	srv := httptest.NewServer(http.HandlerFunc(s.handle))
 	t.Cleanup(srv.Close)
@@ -62,9 +88,12 @@ func New(t *testing.T) *Server {
 	return s
 }
 
-// Describe changes what GetPublicKey reports about the key.
-func (s *Server) Describe(keySpec, keyUsage string) {
-	s.set(func() { s.keySpec, s.keyUsage = keySpec, keyUsage })
+// Describe changes what GetPublicKey reports about the signing key.
+func (s *Server) Describe(keySpec, keyUsage string) { s.DescribeKey(s.KeyARN, keySpec, keyUsage) }
+
+// DescribeKey changes what GetPublicKey reports about one key.
+func (s *Server) DescribeKey(arn, keySpec, keyUsage string) {
+	s.set(func() { s.describe[arn] = [2]string{keySpec, keyUsage} })
 }
 
 // FailWith makes every call return this AWS error type ("" to stop).
@@ -135,7 +164,12 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	s.requests = append(s.requests, Request{Operation: op, Authorization: r.Header.Get("Authorization"), Body: body})
-	failWith, mode, keySpec, keyUsage := s.failWith, s.mode, s.keySpec, s.keyUsage
+	failWith, mode := s.failWith, s.mode
+	keyID, _ := body["KeyId"].(string)
+	desc, known := s.describe[keyID]
+	if !known && op == "GetPublicKey" { // the signing tests look keys up by alias or bare ID
+		desc, keyID = s.describe[s.KeyARN], s.KeyARN
+	}
 	s.mu.Unlock()
 
 	w.Header().Set("Content-Type", "application/x-amz-json-1.1")
@@ -145,12 +179,11 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	switch op {
 	case "GetPublicKey":
-		der, err := x509.MarshalPKIXPublicKey(s.sk.PublicKey())
+		der, err := s.publicKeyDER(keyID)
 		if err != nil {
 			awsError(w, "KMSInternalException", err.Error())
 			return
 		}
-		keyID := s.KeyARN
 		switch mode {
 		case "garbage key":
 			der = []byte("not a public key")
@@ -158,7 +191,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			keyID = "alias/qvault-sealing"
 		}
 		json.NewEncoder(w).Encode(map[string]any{
-			"KeyId": keyID, "PublicKey": der, "KeySpec": keySpec, "KeyUsage": keyUsage,
+			"KeyId": keyID, "PublicKey": der, "KeySpec": desc[0], "KeyUsage": desc[1],
 			"SigningAlgorithms": []string{"ML_DSA_SHAKE_256"},
 		})
 	case "Sign":
@@ -178,10 +211,72 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		json.NewEncoder(w).Encode(map[string]any{"KeyId": s.KeyARN, "Signature": sig, "SigningAlgorithm": "ML_DSA_SHAKE_256"})
+	case "Decapsulate":
+		ct, err := decodeBase64(str(body["SharedSecretCiphertextBlob"]))
+		if err != nil || keyID != s.MLKEMKeyARN || body["EncapsulationAlgorithm"] != "ML_KEM" {
+			awsError(w, "ValidationException", "kmstest decapsulates only ML_KEM with its ML-KEM-1024 key ARN")
+			return
+		}
+		dk := s.dk
+		if mode == "other key" {
+			dk, _ = mlkem.GenerateKey1024()
+		}
+		ss, err := dk.Decapsulate(ct)
+		if err != nil {
+			awsError(w, "InvalidCiphertextException", err.Error())
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"KeyId": keyID, "SharedSecret": ss, "EncapsulationAlgorithm": "ML_KEM"})
+	case "DeriveSharedSecret":
+		der, err := decodeBase64(str(body["PublicKey"]))
+		if err != nil || keyID != s.ECDHKeyARN || body["KeyAgreementAlgorithm"] != "ECDH" {
+			awsError(w, "ValidationException", "kmstest does only ECDH with its P-384 key ARN")
+			return
+		}
+		parsed, err := x509.ParsePKIXPublicKey(der)
+		ecPub, ok := parsed.(*ecdsa.PublicKey)
+		if err != nil || !ok {
+			awsError(w, "ValidationException", "peer public key is not an EC SubjectPublicKeyInfo")
+			return
+		}
+		peer, err := ecPub.ECDH()
+		if err != nil {
+			awsError(w, "ValidationException", err.Error())
+			return
+		}
+		ek := s.ek
+		if mode == "other key" {
+			ek, _ = ecdh.P384().GenerateKey(nil)
+		}
+		ss, err := ek.ECDH(peer)
+		if err != nil {
+			awsError(w, "ValidationException", err.Error())
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"KeyId": keyID, "SharedSecret": ss, "KeyAgreementAlgorithm": "ECDH", "KeyOrigin": "AWS_KMS"})
 	default:
 		awsError(w, "UnknownOperationException", op)
 	}
 }
+
+// publicKeyDER is a key's SubjectPublicKeyInfo, as KMS returns it.
+func (s *Server) publicKeyDER(arn string) ([]byte, error) {
+	switch arn {
+	case s.MLKEMKeyARN:
+		return asn1.Marshal(struct {
+			Algorithm pkix.AlgorithmIdentifier
+			PublicKey asn1.BitString
+		}{
+			pkix.AlgorithmIdentifier{Algorithm: asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 4, 3}},
+			asn1.BitString{Bytes: s.dk.EncapsulationKey().Bytes(), BitLength: 8 * mlkem.EncapsulationKeySize1024},
+		})
+	case s.ECDHKeyARN:
+		return x509.MarshalPKIXPublicKey(s.ek.PublicKey())
+	}
+	return x509.MarshalPKIXPublicKey(s.sk.PublicKey())
+}
+
+func str(v any) string { s, _ := v.(string); return s }
 
 func awsError(w http.ResponseWriter, typ, msg string) {
 	w.Header().Set("X-Amzn-ErrorType", typ)

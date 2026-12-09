@@ -22,7 +22,15 @@ func lockKeygen(args []string) error {
 	fs := flag.NewFlagSet("lock-keygen", flag.ExitOnError)
 	dir := fs.String("dir", ".", "where to write lock.key and lock.pub")
 	noPass := fs.Bool("no-passphrase", false, "do not protect lock.key with a passphrase (not recommended)")
+	awsMLKEM := fs.String("aws-kms-mlkem", "", "keep the key in AWS KMS: an existing ML_KEM_1024 key (use with -aws-kms-p384)")
+	awsECDH := fs.String("aws-kms-p384", "", "keep the key in AWS KMS: an existing ECC_NIST_P384 KEY_AGREEMENT key (use with -aws-kms-mlkem)")
 	fs.Parse(args)
+	if (*awsMLKEM == "") != (*awsECDH == "") {
+		return errors.New("a Lock key in AWS KMS needs both -aws-kms-mlkem and -aws-kms-p384")
+	}
+	if *awsMLKEM != "" {
+		return lockKeygenAWS(*dir, *awsMLKEM, *awsECDH)
+	}
 	pass, err := newKeyPassphrase(*noPass)
 	if err != nil {
 		return err

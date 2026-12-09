@@ -35,7 +35,8 @@ const usage = `qvault - quantum-safe document sealing
   qvault renew  [-key qvault.key] -tsa URL [-tsa-roots certs/] [-chain qvault.chain] <proof.ers|folder>...
 
   Lock (quantum-safe encryption):
-  qvault lock-keygen [-dir .] [-no-passphrase]
+  qvault lock-keygen [-dir .] [-no-passphrase] [-aws-kms-mlkem KEY -aws-kms-p384 KEY]
+                                                       (-aws-kms-* keep both private halves in AWS KMS)
   qvault lock   [-to lock.pub[,other.pub]] [-out qvault-locked] <file|folder>
   qvault unlock [-key lock.key] [-out qvault-unlocked] <file.qvlock|folder>
   qvault share  [-key lock.key] -to their.pub <file.qvlock>
