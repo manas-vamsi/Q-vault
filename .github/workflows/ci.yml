@@ -47,6 +47,26 @@ jobs:
       - name: Browser verifier still builds
         run: GOOS=js GOARCH=wasm go build -o "$RUNNER_TEMP/verify.wasm" ./cmd/verifywasm
 
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t qvault:test .
+      - name: The program runs, as a non-root user, with pyHanko available
+        run: |
+          docker run --rm qvault:test version
+          test "$(docker run --rm --entrypoint id qvault:test -u)" != 0
+          docker run --rm --entrypoint /opt/pyhanko/bin/python qvault:test -c "import pyhanko; print('pyHanko', pyhanko.__version__)"
+      - name: Keys and a sealed-free round trip work inside the image
+        run: |
+          mkdir -p work && chmod 777 work
+          docker run --rm -v "$PWD/work:/work" qvault:test lock-keygen -no-passphrase
+          echo "hello" > work/note.txt
+          docker run --rm -v "$PWD/work:/work" qvault:test lock note.txt
+          docker run --rm -v "$PWD/work:/work" qvault:test unlock qvault-locked
+          cmp work/note.txt work/qvault-unlocked/note.txt
+
   vulnerabilities:
     name: Known vulnerabilities (govulncheck)
     runs-on: ubuntu-latest

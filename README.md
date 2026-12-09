@@ -89,6 +89,15 @@ sha256sum -c SHA256SUMS --ignore-missing          # Windows PowerShell: Get-File
 gh attestation verify <file> -R manas-vamsi/Q-vault   # proves GitHub built it from this repository
 ```
 
+**Or use Docker** (includes Python and pyHanko, so PDF checks work with nothing else installed):
+
+```bash
+docker run --rm -it -v "$PWD:/work" ghcr.io/manas-vamsi/qvault:latest seal -tsa http://timestamp.digicert.com documents
+docker run --rm -v "$PWD:/work" ghcr.io/manas-vamsi/qvault:latest verify deed.pdf qvault-proofs/deed.pdf.<batch>.ers
+```
+
+`-it` lets you type the key's passphrase. The image runs as a non-root user and only sees the folder you mount at `/work`.
+
 The programs are not yet signed with an Apple or Microsoft certificate, so the first run shows a warning. On Windows choose *More info → Run anyway*; on macOS run `xattr -d com.apple.quarantine qvault` once.
 
 ## Quick start
