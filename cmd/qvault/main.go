@@ -39,6 +39,9 @@ const usage = `qvault - quantum-safe document sealing
   Lock (quantum-safe encryption):
   qvault lock-keygen [-dir .] [-no-passphrase] [-aws-kms-mlkem KEY -aws-kms-p384 KEY]
                                                        (-aws-kms-* keep both private halves in AWS KMS)
+  qvault scan   [-lock-to lock.pub[,other.pub]] [-out qvault-locked] [-json] <file|folder>
+                                                       find each file's type and personal data (read locally),
+                                                       and with -lock-to lock the sensitive ones
   qvault lock   [-to lock.pub[,other.pub]] [-out qvault-locked] <file|folder>
   qvault unlock [-key lock.key] [-out qvault-unlocked] <file.qvlock|folder>
   qvault share  [-key lock.key] -to their.pub <file.qvlock>
@@ -71,6 +74,8 @@ func main() {
 		err = lockKeygen(os.Args[2:])
 	case "lock":
 		err = lockCmd(os.Args[2:])
+	case "scan":
+		err = scanCmd(os.Args[2:])
 	case "unlock":
 		err = unlockCmd(os.Args[2:])
 	case "protect-key":

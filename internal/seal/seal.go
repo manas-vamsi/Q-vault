@@ -290,6 +290,9 @@ func writeProofs(s Seal, rhts [][][][]byte, files []string, metas [][]byte, chec
 // ponytail: fixed pool; make it a flag if slow network drives need tuning.
 var fileWorkers = 4 * runtime.GOMAXPROCS(0)
 
+// Parallel is parallel, for other commands that write many files.
+func Parallel(n int, fn func(i int) error) error { return parallel(n, fn) }
+
 // parallel calls fn(i) for every i in [0, n) on up to fileWorkers goroutines.
 // It stops handing out work after the first failure and returns the error of
 // the lowest failing index, so the result doesn't depend on scheduling.
