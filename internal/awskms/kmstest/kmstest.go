@@ -157,6 +157,11 @@ func (s *Server) Setenv(t *testing.T) {
 }
 
 func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
+	// No connection reuse: the SDK can close a pooled connection while
+	// draining a reply whose call context was just cancelled, and the next
+	// call then fails on it. Real AWS hides this with retries; tests run
+	// with AWS_MAX_ATTEMPTS=1, so they would fail now and then.
+	w.Header().Set("Connection", "close")
 	raw, _ := io.ReadAll(r.Body)
 	var body map[string]any
 	json.Unmarshal(raw, &body)
