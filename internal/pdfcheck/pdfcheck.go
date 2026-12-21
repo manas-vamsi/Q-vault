@@ -111,6 +111,20 @@ func (c Checker) Check(ctx context.Context, paths []string) (map[string]*Result,
 	return out, nil
 }
 
+// withoutSecrets drops qvault's secret environment variables (key
+// passphrase, HSM PIN), which the helper never needs.
+func withoutSecrets(env []string) []string {
+	var out []string
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		if k := strings.ToUpper(k); k == "QVAULT_PASSPHRASE" || k == "QVAULT_PKCS11_PIN" {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 // run executes the helper once with a timeout and bounded output.
 func (c Checker) run(ctx context.Context, scriptPath string, paths, trust []string, timeout time.Duration) (map[string]*Result, error) {
 	req, err := json.Marshal(map[string][]string{"files": paths, "trust": trust})
@@ -121,6 +135,7 @@ func (c Checker) run(ctx context.Context, scriptPath string, paths, trust []stri
 	defer cancel()
 	cmd := exec.CommandContext(ctx, c.Python, "-I", scriptPath)
 	cmd.Stdin = bytes.NewReader(req)
+	cmd.Env = withoutSecrets(os.Environ())
 	cmd.WaitDelay = 5 * time.Second
 	stdout, stderr := &capped{max: maxStdout}, &capped{max: maxStderr}
 	cmd.Stdout, cmd.Stderr = stdout, stderr

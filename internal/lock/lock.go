@@ -48,6 +48,7 @@ const (
 	keySize      = 32
 	tagSize      = 16
 	hpkeInfo     = "qvault-lock/v1 data key "
+	encSize      = 1568 + 97 // MLKEM1024-P384 encapsulation: ML-KEM ciphertext + P-384 point
 	commitLabel  = "qvault-lock/v1 key commitment"
 )
 
@@ -315,15 +316,29 @@ func wrap(dek []byte, pub hpke.PublicKey, ad []byte) (Recipient, error) {
 func unwrap(h *header, priv hpke.PrivateKey, ad []byte) ([]byte, error) {
 	id := KeyID(priv.PublicKey())
 	found := false
+	var keyErr error
 	for _, rc := range h.Recipients {
 		if rc.KeyID != id {
 			continue
 		}
 		found = true
-		dek, err := hpke.Open(priv, kdf, aead, append([]byte(hpkeInfo), ad...), rc.WrappedKey)
+		if len(rc.WrappedKey) < encSize {
+			continue
+		}
+		// hpke.Open in its two steps, so that a key that could not be used
+		// (say, a KMS refusing access) is not reported as a damaged file.
+		r, err := hpke.NewRecipient(rc.WrappedKey[:encSize], priv, kdf, aead, append([]byte(hpkeInfo), ad...))
+		if err != nil {
+			keyErr = err
+			continue
+		}
+		dek, err := r.Open(nil, rc.WrappedKey[encSize:])
 		if err == nil && len(dek) == keySize && hmac.Equal(commitment(dek, h.Fixed.FileID), h.Fixed.Commit) {
 			return dek, nil
 		}
+	}
+	if keyErr != nil {
+		return nil, fmt.Errorf("lock: could not use your key: %w", keyErr)
 	}
 	if found {
 		return nil, errors.New("lock: your wrapped key in this file is damaged or does not belong to it")

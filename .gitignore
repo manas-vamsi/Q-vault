@@ -24,3 +24,6 @@ qvault-unlocked/
 
 # forged-deed demo output
 qvault-demo-*/
+
+# The website is its own repository (qvault-in/qvault-in.github.io)
+site/

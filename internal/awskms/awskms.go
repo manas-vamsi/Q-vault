@@ -64,13 +64,21 @@ func Open(ctx context.Context, keyID string) (*Signer, error) {
 	if !ok || len(pub.Bytes()) != mldsa.MLDSA87PublicKeySize {
 		return nil, fmt.Errorf("AWS KMS key %s: public key is not ML-DSA-87", keyID)
 	}
-	// Pin the exact key: an alias can be pointed at another key later.
-	arn := aws.ToString(out.KeyId)
-	if regionOf(arn) == "" || !strings.Contains(arn, ":key/") {
-		return nil, fmt.Errorf("AWS KMS key %s: GetPublicKey did not return the key's ARN (got %q)", keyID, arn)
+	arn, err := pinnedARN(keyID, aws.ToString(out.KeyId))
+	if err != nil {
+		return nil, err
 	}
 	s.pub, s.arn = pub.Bytes(), arn
 	return s, nil
+}
+
+// pinnedARN checks that GetPublicKey named the key by its full ARN. Key
+// files store that ARN: an alias can be pointed at another key later.
+func pinnedARN(keyID, arn string) (string, error) {
+	if regionOf(arn) == "" || !strings.Contains(arn, ":key/") {
+		return "", fmt.Errorf("AWS KMS key %s: GetPublicKey did not return the key's ARN (got %q)", keyID, arn)
+	}
+	return arn, nil
 }
 
 // Connect returns a signer for a key without calling KMS, so signing needs

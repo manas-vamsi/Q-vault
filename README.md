@@ -4,7 +4,7 @@
 
 Q-Vault seals signed documents (contracts, land records, court orders, compliance records) with post-quantum cryptography. You can then prove, years later, that a document existed, that its signature was valid when sealed, and that not one byte has changed. This holds even after quantum computers break RSA and ECDSA.
 
-> **Status:** early development. No release yet. APIs and formats will change.
+> **Status:** early development. APIs and formats may still change.
 
 ---
 
@@ -67,9 +67,42 @@ One post-quantum signature covers a whole batch. So large PQC signatures add alm
 
 ---
 
+## Download
+
+Ready-made programs are on the [Releases page](https://github.com/manas-vamsi/Q-vault/releases): pick the file for your system.
+
+| System | File |
+|---|---|
+| Windows (most PCs) | `qvault_<version>_windows_amd64.zip` |
+| Windows on ARM | `qvault_<version>_windows_arm64.zip` |
+| Mac with Apple chip (M1 and later) | `qvault_<version>_darwin_arm64.tar.gz` |
+| Mac with Intel chip | `qvault_<version>_darwin_amd64.tar.gz` |
+| Linux | `qvault_<version>_linux_amd64.tar.gz` (or `_arm64`) |
+| Any browser, offline | `qvault-verifier.html`: checks proofs without installing anything |
+
+Unpack it and run `qvault version` to check it works. Sealing PDFs also needs Python with pyHanko (see Quick start); everything else needs nothing extra.
+
+**Check your download before you trust it.** Every file is listed with its SHA-256 fingerprint in `SHA256SUMS`, and GitHub records signed proof of which code built it:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing          # Windows PowerShell: Get-FileHash <file>
+gh attestation verify <file> -R manas-vamsi/Q-vault   # proves GitHub built it from this repository
+```
+
+**Or use Docker** (includes Python and pyHanko, so PDF checks work with nothing else installed):
+
+```bash
+docker run --rm -it -v "$PWD:/work" ghcr.io/manas-vamsi/qvault:latest seal -tsa http://timestamp.digicert.com documents
+docker run --rm -v "$PWD:/work" ghcr.io/manas-vamsi/qvault:latest verify deed.pdf qvault-proofs/deed.pdf.<batch>.ers
+```
+
+`-it` lets you type the key's passphrase. The image runs as a non-root user and only sees the folder you mount at `/work`.
+
+The programs are not yet signed with an Apple or Microsoft certificate, so the first run shows a warning. On Windows choose *More info → Run anyway*; on macOS run `xattr -d com.apple.quarantine qvault` once.
+
 ## Quick start
 
-Requires Go 1.26+ and, for PDF signature checks, Python with pyHanko.
+To build from source instead: Go 1.26+ and, for PDF signature checks, Python with pyHanko.
 
 ```bash
 python -m venv .venv && .venv/Scripts/pip install -r requirements.txt   # Linux/macOS: .venv/bin/pip
@@ -100,10 +133,10 @@ aws kms create-key --key-spec ML_DSA_87 --key-usage SIGN_VERIFY --region ap-sout
 
 - Q-Vault sends AWS only a 64-byte value (the FIPS 204 "external mu"), never documents or their hashes. One batch costs one key check and one signature.
 - Every signature AWS returns is verified against the public key pinned in `qvault.key` before it is used, so a swapped key or an altered reply can't produce a seal.
-- AWS KMS has no SLH-DSA key type yet, so the SLH-DSA half stays in the passphrase-protected `qvault.key`. A seal needs both halves: neither AWS access alone nor the key file alone can forge one.
+- AWS KMS has no SLH-DSA key type yet, so the SLH-DSA half stays in the passphrase-protected `qvault.key` (or in Google Cloud KMS, below). A seal needs both halves: neither AWS access alone nor the key file alone can forge one.
 - `qvault.pub` and proofs are unchanged, and verifying never contacts AWS.
 - Lock author signatures (`lock -sign`) use only the ML-DSA-87 half, so anyone allowed `kms:Sign` on the key can sign files as the author. Grant `kms:Sign` narrowly and alert on it in CloudTrail.
-- Keep `qvault.key` passphrase-protected even with KMS: it holds the SLH-DSA half and the pinned KMS key.
+- Keep `qvault.key` passphrase-protected even with KMS: it holds the SLH-DSA half and the pinned KMS key (unless that half is in Google Cloud KMS too, below).
 - Credentials come from the standard AWS chain (environment, SSO or shared profiles, instance or container role).
 
 **Sealing key in Google Cloud KMS (optional):**
@@ -121,7 +154,34 @@ gcloud kms keys create sealing --keyring qvault --location asia-south1 \
 - Google offers post-quantum keys at the SOFTWARE protection level only (no HSM yet). The key still never leaves Google, and IAM and Cloud Audit Logs control and record every use.
 - Requests and replies carry CRC32C checksums, which are checked; every signature is also verified against the pinned public key, as with AWS. Lock author signatures need only the ML-DSA-87 half here too, so grant signing access narrowly.
 - Credentials come from Application Default Credentials (`GOOGLE_APPLICATION_CREDENTIALS`, `gcloud auth application-default login`, or the attached service account). `QVAULT_GCP_KMS_ENDPOINT` sets a different https endpoint, such as Private Service Connect.
-- Cloud KMS does have SLH-DSA-SHA2-128s keys, but its API takes no FIPS 205 signing context, while Q-Vault seals bind the context `qvault-seal/v4`. So the SLH-DSA half stays in `qvault.key` for now; moving it needs a new seal format version.
+
+**Both halves in Google Cloud KMS (optional):** the SLH-DSA half can live in Cloud KMS too, as a key version with algorithm `PQ_SIGN_SLH_DSA_SHA2_128S` (pure SLH-DSA, not the `HASH_` variant). Then `qvault.key` holds no secret at all, only the two key names and their pinned public keys, so it needs no passphrase:
+
+```bash
+gcloud kms keys create sealing-slh --keyring qvault --location asia-south1 \
+  --purpose asymmetric-signing --default-algorithm pq-sign-slh-dsa-sha2-128s --protection-level software
+./qvault keygen -gcp-kms .../cryptoKeys/sealing/cryptoKeyVersions/1 \
+                -gcp-kms-slhdsa .../cryptoKeys/sealing-slh/cryptoKeyVersions/1
+```
+
+- The ML-DSA-87 half can be in AWS instead: `-aws-kms KEY -gcp-kms-slhdsa VERSION`.
+- Q-Vault sends Google only the short seal statement (batch number, tree root, time, timestamp hash), never documents.
+- Anyone with signing access to both keys can make seals, so treat that access like the key itself. Keeping the halves with two providers (AWS + Google) means one provider alone can't.
+- Not yet tested against the real Google Cloud KMS: the code follows Google's documentation, and every signature is verified before use, so a difference shows up as a clear error at `keygen`, never as a bad seal.
+
+**Sealing key in your own HSM (PKCS#11 3.2, optional):** `-pkcs11 URI` keeps the ML-DSA-87 half in an on-premise HSM, and `-pkcs11-slhdsa URI` the SLH-DSA half. The keys must already exist on the token (made with the HSM's own tools). Q-Vault uses the PKCS#11 3.2 mechanisms `CKM_ML_DSA` (with a signing context) and `CKM_SLH_DSA`, so the HSM signs the whole short statement.
+
+```bash
+export QVAULT_PKCS11_MODULE=/usr/lib/softhsm/libsofthsm2.so   # your HSM vendor's PKCS#11 library
+./qvault keygen -pkcs11 "pkcs11:token=qvault;object=seal-mldsa"                 -pkcs11-slhdsa "pkcs11:token=qvault;object=seal-slh"
+```
+
+- Keys are named by RFC 7512 URIs with `token`, `object` and/or `id` only. The library path comes only from `QVAULT_PKCS11_MODULE`, never from a key file, so a tampered key file can't make qvault load other code; `module-path` and `pin-value` in a URI are refused.
+- qvault asks for the token PIN (or reads `QVAULT_PKCS11_PIN` in scripts) and never stores it. The halves can be mixed: ML-DSA-87 in AWS, Google or an HSM; SLH-DSA in Google, an HSM or the key file.
+- Every signature is checked against the pinned public key, and `keygen` proves the HSM honours the signing context before writing anything.
+- Needs an HSM whose PKCS#11 library supports ML-DSA and SLH-DSA (PKCS#11 3.2). Tested end to end (keygen, seal, verify) on Linux against SoftHSMv2's development version (main, December 2026) built with OpenSSL 3.5; its signatures are checked by independent ML-DSA and SLH-DSA code. Not yet tested with a hardware HSM or a Windows HSM library. `go test ./internal/pkcs11` runs the same checks against your HSM: see `TestRealModule` for the settings.
+
+**Seal format v5:** seals made from December 2026 use format `qvault-seal/v5`. Its SLH-DSA signature has an empty FIPS 205 context, because Cloud KMS takes none; the format name is still the first line of the signed statement, so the signature can't be reused for anything else. ML-DSA-87 keeps the context `qvault-seal/v5`. Proofs in the older `qvault-seal/v4` format still verify, and old and new seals can share one chain.
 
 **Lock (secrecy):**
 
@@ -135,6 +195,7 @@ gcloud kms keys create sealing --keyring qvault --location asia-south1 \
 
 - **Author signatures** (`-sign`, ML-DSA-87 with your sealing key) sit inside the encryption: recipients can check who locked a file (`unlock -author`), outsiders can't even see who signed, and a recipient who holds the file key still can't forge content under the author's name. Without `-sign`, Lock gives secrecy, not authorship: anyone with your `lock.pub` can make a file you can open.
 - **Revoke** re-encrypts under a brand-new key for exactly the `-keep` list (never trusting the list stored in the file). It can't take back copies already opened or saved. Safety rules: with `-sign`, each original must be validly signed by that key, because the person losing access could have swapped in their own content (override: `-trust-content`); a signed file is never silently made unsigned (`-drop-signature`); removing your own access needs `-force`; files that fail are listed and left unchanged.
+- **Lock key in AWS KMS (optional):** `lock-keygen -aws-kms-mlkem KEY -aws-kms-p384 KEY` uses two existing AWS KMS keys, an `ML_KEM_1024` key (usage `ENCAPSULATE_DECAPSULATE`) and an `ECC_NIST_P384` key (usage `KEY_AGREEMENT`), as the two halves of the hybrid Lock key. They never leave AWS's FIPS 140-3 Level 3 hardware. `lock.key` then holds no secret, only the two key ARNs and their public keys; `lock.pub` and locked files are exactly as before. Opening a file needs `kms:Decapsulate` and `kms:DeriveSharedSecret`; `lock-keygen` also needs `kms:GetPublicKey` once, and proves AWS can open a test file before writing anything. AWS returns each half's shared secret to qvault over TLS (that is how these KMS operations work), so the machine running `unlock` must be trusted. Not yet tested against the real AWS.
 - A public key only proves who signed if it really is that person's. Each person makes their own keys (never make keys for someone else) and reads out their key ID by phone or in person: `keygen`, `lock-keygen`, `lock -sign`, `unlock -author`, `verify` and the browser verifier all show it. A sealing key's ID covers both halves, so a `qvault.pub` with either half swapped shows a different ID.
 
 **Signed receipts (proof the other side received a file):** the receiver seals what they opened with their own sealing key and sends back the proofs:
@@ -189,7 +250,10 @@ QVAULT_VERIFY=1 go test -run Verif ./internal/seal/ ./internal/lock/   # exhaust
 - [x] Passphrase-protected private keys (Argon2id + AES-256-GCM): `keygen` and `lock-keygen` protect new keys; `protect-key` protects existing ones; scripts can use `QVAULT_PASSPHRASE`
 - [x] Sealing key in AWS KMS (`keygen -aws-kms`): ML-DSA-87 half in FIPS 140-3 Level 3 hardware via the FIPS 204 external-mu interface; provider-neutral, so other key stores plug in the same way
 - [x] Sealing key in Google Cloud KMS (`keygen -gcp-kms`): ML-DSA-87 external-mu key version, REST API with CRC32C checks
-- [ ] SLH-DSA half in a KMS too (AWS has none; Google's signs only with an empty context, so it needs a new seal format), on-premise HSMs (PKCS#11 3.2), Lock keys in a KMS
+- [x] SLH-DSA half in Google Cloud KMS too (`keygen -gcp-kms-slhdsa`), with seal format v5
+- [x] Lock keys in AWS KMS (`lock-keygen -aws-kms-mlkem -aws-kms-p384`): ML-KEM-1024 + P-384
+- [x] On-premise HSMs (PKCS#11 3.2): `keygen -pkcs11` / `-pkcs11-slhdsa`, no cgo
+- [ ] Test every KMS option against the real AWS and Google Cloud, and PKCS#11 against a hardware HSM
 - [ ] Sealed, tamper-proof access logs
 - [ ] Connectors (Google Drive, Microsoft 365, Zoho, and others)
 - [x] Offline browser verifier: one self-contained HTML page (Go compiled to WebAssembly), nothing uploaded

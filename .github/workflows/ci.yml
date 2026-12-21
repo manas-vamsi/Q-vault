@@ -11,6 +11,7 @@ on:
   schedule:
     - cron: "30 3 * * 1" # Monday 09:00 IST
   workflow_dispatch:
+  workflow_call: # the release workflow runs these same checks first
 
 permissions:
   contents: read
@@ -27,11 +28,11 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install the PDF checker (pyHanko) into .venv
@@ -46,12 +47,33 @@ jobs:
       - name: Browser verifier still builds
         run: GOOS=js GOARCH=wasm go build -o "$RUNNER_TEMP/verify.wasm" ./cmd/verifywasm
 
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t qvault:test .
+      - name: The program runs, as a non-root user, with pyHanko available
+        run: |
+          docker run --rm qvault:test version
+          test "$(docker run --rm --entrypoint id qvault:test -u)" != 0
+          docker run --rm --entrypoint /opt/pyhanko/bin/python qvault:test -c "import importlib.metadata as m, pyhanko; print('pyHanko', m.version('pyHanko'))"
+      - name: Keys and a sealed-free round trip work inside the image
+        run: |
+          mkdir -p work && chmod 777 work
+          docker run --rm -v "$PWD/work:/work" qvault:test lock-keygen -no-passphrase
+          echo "hello" > work/note.txt
+          docker run --rm -v "$PWD/work:/work" qvault:test lock note.txt
+          docker run --rm -v "$PWD/work:/work" qvault:test unlock qvault-locked
+          # Opened files are owner-only (0600), so compare as the image's user.
+          docker run --rm -v "$PWD/work:/work" --entrypoint cmp qvault:test note.txt qvault-unlocked/note.txt
+
   vulnerabilities:
     name: Known vulnerabilities (govulncheck)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: govulncheck (fails only if our code reaches a vulnerable function)

@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"github.com/manas-vamsi/Q-vault/internal/lock"
 	"github.com/manas-vamsi/Q-vault/internal/pdfcheck"
@@ -22,7 +23,15 @@ func lockKeygen(args []string) error {
 	fs := flag.NewFlagSet("lock-keygen", flag.ExitOnError)
 	dir := fs.String("dir", ".", "where to write lock.key and lock.pub")
 	noPass := fs.Bool("no-passphrase", false, "do not protect lock.key with a passphrase (not recommended)")
+	awsMLKEM := fs.String("aws-kms-mlkem", "", "keep the key in AWS KMS: an existing ML_KEM_1024 key (use with -aws-kms-p384)")
+	awsECDH := fs.String("aws-kms-p384", "", "keep the key in AWS KMS: an existing ECC_NIST_P384 KEY_AGREEMENT key (use with -aws-kms-mlkem)")
 	fs.Parse(args)
+	if (*awsMLKEM == "") != (*awsECDH == "") {
+		return errors.New("a Lock key in AWS KMS needs both -aws-kms-mlkem and -aws-kms-p384")
+	}
+	if *awsMLKEM != "" {
+		return lockKeygenAWS(*dir, *awsMLKEM, *awsECDH)
+	}
 	pass, err := newKeyPassphrase(*noPass)
 	if err != nil {
 		return err
@@ -56,11 +65,10 @@ func lockCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	n := 0
-	skipped := 0
-	err = eachFile(fs.Arg(0), *out, func(src, rel string) error {
+	var n, skipped atomic.Int64
+	err = eachFile(fs.Arg(0), *out, true, func(src, rel string) error {
 		if strings.HasSuffix(rel, lockExt) {
-			skipped++ // already locked: never lock a locked file again
+			skipped.Add(1) // already locked: never lock a locked file again
 			return nil
 		}
 		in, err := os.Open(src)
@@ -68,7 +76,7 @@ func lockCmd(args []string) error {
 			return err
 		}
 		defer in.Close()
-		n++
+		n.Add(1)
 		return writeNewAtomic(filepath.Join(*out, filepath.FromSlash(rel)+lockExt), func(w io.Writer) error {
 			return lock.Encrypt(w, in, pubs, rel, author)
 		})
@@ -76,13 +84,13 @@ func lockCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	if n == 0 {
+	if n.Load() == 0 {
 		return fmt.Errorf("no files to lock in %s", fs.Arg(0))
 	}
-	if skipped > 0 {
-		fmt.Printf("Skipped %d already-locked %s files.\n", skipped, lockExt)
+	if skipped.Load() > 0 {
+		fmt.Printf("Skipped %d already-locked %s files.\n", skipped.Load(), lockExt)
 	}
-	fmt.Printf("Locked %d files into %s. They can be opened by these key IDs:\n", n, *out)
+	fmt.Printf("Locked %d files into %s. They can be opened by these key IDs:\n", n.Load(), *out)
 	for _, k := range pubs {
 		fmt.Printf("  %s\n", lock.KeyID(k))
 	}
@@ -116,9 +124,9 @@ func unlockCmd(args []string) error {
 		}
 		ak, authorID = pub, pub.KeyID()
 	}
-	unchecked := 0 // files with an author signature nobody checked
-	n := 0
-	err = eachFile(fs.Arg(0), *out, func(src, rel string) error {
+	var unchecked atomic.Int64 // files with an author signature nobody checked
+	var n atomic.Int64
+	err = eachFile(fs.Arg(0), *out, true, func(src, rel string) error {
 		if !strings.HasSuffix(rel, lockExt) {
 			return nil
 		}
@@ -127,7 +135,7 @@ func unlockCmd(args []string) error {
 			return err
 		}
 		defer in.Close()
-		n++
+		n.Add(1)
 		rel = strings.TrimSuffix(rel, lockExt)
 		err = writeNewAtomic(filepath.Join(*out, filepath.FromSlash(rel)), func(w io.Writer) error {
 			op, err := lock.Decrypt(w, in, k, ak)
@@ -140,7 +148,7 @@ func unlockCmd(args []string) error {
 				return fmt.Errorf("this file was locked as %q but is named %q (renamed or swapped?)", pdfcheck.Clean(op.Name), pdfcheck.Clean(path.Base(rel)))
 			}
 			if op.AuthorID != nil && !op.Verified {
-				unchecked++
+				unchecked.Add(1)
 			}
 			return nil
 		})
@@ -152,15 +160,15 @@ func unlockCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	if n == 0 {
+	if n.Load() == 0 {
 		return fmt.Errorf("no locked files (%s) in %s", lockExt, fs.Arg(0))
 	}
-	fmt.Printf("Opened %d files into %s\n", n, *out)
+	fmt.Printf("Opened %d files into %s\n", n.Load(), *out)
 	if ak != nil {
-		fmt.Printf("All %d files are signed by author key %s (verified).\n", n, authorID)
+		fmt.Printf("All %d files are signed by author key %s (verified).\n", n.Load(), authorID)
 	}
-	if unchecked > 0 {
-		fmt.Printf("%d file(s) carry an author signature that was NOT checked: add -author <their qvault.pub> to verify.\n", unchecked)
+	if unchecked.Load() > 0 {
+		fmt.Printf("%d file(s) carry an author signature that was NOT checked: add -author <their qvault.pub> to verify.\n", unchecked.Load())
 	}
 	return nil
 }
@@ -220,7 +228,7 @@ func revokeCmd(args []string) error {
 	n := 0
 	removed := map[string]bool{}
 	var failed []string
-	err = eachFile(fs.Arg(0), filepath.Join(fs.Arg(0), ".none"), func(src, rel string) error {
+	err = eachFile(fs.Arg(0), filepath.Join(fs.Arg(0), ".none"), false, func(src, rel string) error {
 		if !strings.HasSuffix(rel, lockExt) {
 			return nil
 		}
@@ -376,7 +384,9 @@ func shareCmd(args []string) error {
 
 // eachFile calls fn for a single file, or for every file under a folder
 // (skipping outDir), with a slash-separated name relative to the folder.
-func eachFile(src, outDir string, fn func(path, rel string) error) error {
+// With parallel, files are handled concurrently (fn must be safe for that):
+// syncing each written file to disk dominates, so one at a time is slow.
+func eachFile(src, outDir string, parallel bool, fn func(path, rel string) error) error {
 	st, err := os.Stat(src)
 	if err != nil {
 		return err
@@ -388,8 +398,12 @@ func eachFile(src, outDir string, fn func(path, rel string) error) error {
 	if err != nil {
 		return err
 	}
-	for _, rel := range files {
-		if err := fn(filepath.Join(src, filepath.FromSlash(rel)), rel); err != nil {
+	one := func(i int) error { return fn(filepath.Join(src, filepath.FromSlash(files[i])), files[i]) }
+	if parallel {
+		return seal.Parallel(len(files), one)
+	}
+	for i := range files {
+		if err := one(i); err != nil {
 			return err
 		}
 	}

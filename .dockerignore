@@ -1,0 +1,8 @@
+# Allow-list: only what the image build needs is sent to Docker, so private
+# local files (keys, proofs, notes, .venv) can never end up in an image.
+*
+!go.mod
+!go.sum
+!cmd/
+!internal/
+!requirements.txt
