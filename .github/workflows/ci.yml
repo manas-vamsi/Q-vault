@@ -65,7 +65,8 @@ jobs:
           echo "hello" > work/note.txt
           docker run --rm -v "$PWD/work:/work" qvault:test lock note.txt
           docker run --rm -v "$PWD/work:/work" qvault:test unlock qvault-locked
-          cmp work/note.txt work/qvault-unlocked/note.txt
+          # Opened files are owner-only (0600), so compare as the image's user.
+          docker run --rm -v "$PWD/work:/work" --entrypoint cmp qvault:test note.txt qvault-unlocked/note.txt
 
   vulnerabilities:
     name: Known vulnerabilities (govulncheck)
