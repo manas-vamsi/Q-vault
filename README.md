@@ -102,7 +102,7 @@ The programs are not yet signed with an Apple or Microsoft certificate, so the f
 
 ## Quick start
 
-To build from source instead: Go 1.26+ and, for PDF signature checks, Python with pyHanko.
+To build from source instead: Go 1.26+ and, for PDF signature checks and reading PDFs in `scan`, Python with pyHanko and pypdf (`requirements.txt`).
 
 ```bash
 python -m venv .venv && .venv/Scripts/pip install -r requirements.txt   # Linux/macOS: .venv/bin/pip
@@ -213,6 +213,10 @@ The sender checks each receipt against its own original with the receiver's `qva
 
 **Forged-deed demo:** `python demo/forged_deed_demo.py` (from the repo root, with the `.venv` Python and a built `qvault.exe`/`qvault`) signs a fictional sale deed with RSA-2048, seals it, then forges a second deed with the same RSA key, simulating RSA broken in the future. A standard PDF signature check accepts both deeds; `qvault verify` accepts only the genuine one. Output goes to a new `qvault-demo-<time>` folder. It uses DigiCert's timestamp service by default (`--tsa` to change). `go test ./cmd/qvault -run ForgedDeed` runs it against a local test timestamp service.
 
+**Find sensitive files (`qvault scan`):** `qvault scan -lock-to hr-lock.pub ./hr-files` reads each file on this machine (text, HTML/XML, Word `.docx`, and PDFs via pypdf) and decides what to lock. Personal data (Aadhaar with its checksum, PAN, UAN, bank account, IFSC, passport, mobile, email) is found by exact rules and only ever printed masked. The document type (offer letter, payslip, KYC, medical record, and others) comes from a small model built into the program (Naive Bayes, `internal/intake/model.json`; retrain with `go run ./internal/intake/train`). A file is locked if it holds a strong identifier, is a sensitive type, or cannot be read or classified with confidence. Nothing is sent anywhere. `-json` gives machine-readable output. The model knows English templates only and can be wrong; unclear files are locked, never skipped.
+
+**HR records demo:** `python demo/hr_records_demo.py` (add `--pause` to present it step by step) builds a fictional employee folder, scans and locks the sensitive files for HR, seals everything, shows an edited offer letter failing verification while the original passes, and shows that only HR's key opens the locked files. `go test ./cmd/qvault -run HRDemo` runs it in tests.
+
 ---
 
 ## Verification
@@ -254,6 +258,7 @@ QVAULT_VERIFY=1 go test -run Verif ./internal/seal/ ./internal/lock/   # exhaust
 - [x] Lock keys in AWS KMS (`lock-keygen -aws-kms-mlkem -aws-kms-p384`): ML-KEM-1024 + P-384
 - [x] On-premise HSMs (PKCS#11 3.2): `keygen -pkcs11` / `-pkcs11-slhdsa`, no cgo
 - [ ] Test every KMS option against the real AWS and Google Cloud, and PKCS#11 against a hardware HSM
+- [x] Local document scan (`qvault scan`): personal-data rules plus a built-in document-type model; locks what is sensitive
 - [ ] Sealed, tamper-proof access logs
 - [ ] Connectors (Google Drive, Microsoft 365, Zoho, and others)
 - [x] Offline browser verifier: one self-contained HTML page (Go compiled to WebAssembly), nothing uploaded

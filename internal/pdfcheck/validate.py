@@ -38,6 +38,7 @@ def check_signature(sig: EmbeddedPdfSignature, vc: ValidationContext) -> dict:
         valid=bool(st.valid),
         trusted=bool(st.trusted),
         revoked=bool(st.revoked),
+        trust_problem=name(getattr(st, "trust_problem_indic", None)) or "",
         coverage=name(st.coverage) or "",
         modification=name(st.modification_level) or "",
         digest=st.md_algorithm or "",

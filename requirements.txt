@@ -1,2 +1,5 @@
-# Runtime deps for the embedded PDF signature checker (internal/pdfcheck/validate.py)
+# Runtime deps for the embedded Python helpers:
+#   PDF signature checker (internal/pdfcheck/validate.py) and
+#   PDF text for qvault scan (internal/intake/pdftext.py)
 pyHanko==0.38.2
+pypdf==7.4.2
