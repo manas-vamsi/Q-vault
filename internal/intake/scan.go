@@ -60,8 +60,16 @@ const maxRead = 8 << 20
 
 // Scan classifies one file and finds its personal data.
 func (m *Model) Scan(path, rel string) Result {
-	r := Result{File: rel}
 	text, err := Text(path)
+	return m.Judge(rel, text, err)
+}
+
+// Judge classifies text read from rel (or the error reading it).
+func (m *Model) Judge(rel, text string, err error) Result {
+	r := Result{File: rel}
+	if err == nil && strings.TrimSpace(text) == "" {
+		err = errors.New("no text found (a scanned image?)")
+	}
 	if err != nil {
 		// Unreadable files are protected: we can't tell what is inside.
 		r.Type, r.Lock, r.Error = Unknown, true, err.Error()

@@ -30,6 +30,7 @@ type Signature struct {
 	Valid        bool   `json:"valid"`                  // cryptographically valid
 	Trusted      bool   `json:"trusted"`                // chains to a given trust root
 	Revoked      bool   `json:"revoked,omitempty"`
+	TrustProblem string `json:"trust_problem,omitempty"` // pyHanko's AdES reason when not trusted
 	Coverage     string `json:"coverage,omitempty"`
 	Modification string `json:"modification,omitempty"`
 	Digest       string `json:"digest,omitempty"`
@@ -111,9 +112,9 @@ func (c Checker) Check(ctx context.Context, paths []string) (map[string]*Result,
 	return out, nil
 }
 
-// withoutSecrets drops qvault's secret environment variables (key
-// passphrase, HSM PIN), which the helper never needs.
-func withoutSecrets(env []string) []string {
+// WithoutSecrets drops qvault's secret environment variables (key
+// passphrase, HSM PIN), which Python helpers never need.
+func WithoutSecrets(env []string) []string {
 	var out []string
 	for _, kv := range env {
 		k, _, _ := strings.Cut(kv, "=")
@@ -135,7 +136,7 @@ func (c Checker) run(ctx context.Context, scriptPath string, paths, trust []stri
 	defer cancel()
 	cmd := exec.CommandContext(ctx, c.Python, "-I", scriptPath)
 	cmd.Stdin = bytes.NewReader(req)
-	cmd.Env = withoutSecrets(os.Environ())
+	cmd.Env = WithoutSecrets(os.Environ())
 	cmd.WaitDelay = 5 * time.Second
 	stdout, stderr := &capped{max: maxStdout}, &capped{max: maxStderr}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
@@ -204,15 +205,33 @@ func (r *Result) Short() string {
 		case s.Intact && s.Valid && s.Trusted && !s.Revoked:
 			state = "valid, trusted"
 		case s.Intact && s.Valid:
-			state = "valid, NOT trusted (signer's CA not in trust list)"
+			state = "valid, NOT trusted (" + trustReason(s) + ")"
 		}
 		who := s.Signer
+		if cn, ok := strings.CutPrefix(who, "Common Name: "); ok {
+			who, _, _ = strings.Cut(cn, ",") // the full subject is in the proof
+		}
 		if who == "" {
 			who = s.Field
 		}
 		parts[i] = fmt.Sprintf("%s: %s", Clean(who), state)
 	}
 	return strings.Join(parts, "; ")
+}
+
+// trustReason explains in plain words why a sound signature isn't trusted.
+func trustReason(s Signature) string {
+	switch {
+	case s.Revoked || strings.HasPrefix(s.TrustProblem, "REVOKED"):
+		return "signer's certificate was revoked"
+	case s.TrustProblem == "OUT_OF_BOUNDS_NO_POE" || s.TrustProblem == "EXPIRED":
+		return "signer's certificate has expired and the PDF has no timestamp proving when it was signed"
+	case s.TrustProblem == "NOT_YET_VALID":
+		return "signer's certificate is not valid yet"
+	case s.TrustProblem == "NO_CERTIFICATE_CHAIN_FOUND" || s.TrustProblem == "":
+		return "signer's CA not in trust list"
+	}
+	return "certificate check: " + Clean(s.TrustProblem)
 }
 
 // Clean makes untrusted text (from PDFs or proof files) safe to print: control

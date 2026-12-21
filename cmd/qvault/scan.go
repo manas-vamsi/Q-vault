@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/hpke"
 	"encoding/json"
 	"errors"
@@ -26,6 +27,7 @@ func scanCmd(args []string) error {
 	lockTo := fs.String("lock-to", "", "also lock the sensitive files for these comma-separated lock.pub files")
 	out := fs.String("out", "qvault-locked", "folder for locked files (with -lock-to)")
 	asJSON := fs.Bool("json", false, "print results as JSON (for other software)")
+	py := fs.String("python", envOr("QVAULT_PYTHON", "python"), "Python with pypdf installed, to read PDFs")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
 		return errors.New("scan needs one file or folder")
@@ -40,13 +42,26 @@ func scanCmd(args []string) error {
 			return err
 		}
 	}
+	pdfs, err := pdfTexts(fs.Arg(0), *out, *py)
+	if err != nil {
+		return err
+	}
 	var mu sync.Mutex
 	var results []intake.Result
 	err = eachFile(fs.Arg(0), *out, true, func(src, rel string) error {
 		if strings.HasSuffix(rel, lockExt) {
 			return nil // already locked
 		}
-		r := m.Scan(src, rel)
+		var r intake.Result
+		if p, ok := pdfs[src]; ok {
+			var perr error
+			if p.Error != "" {
+				perr = errors.New(p.Error)
+			}
+			r = m.Judge(rel, p.Text, perr)
+		} else {
+			r = m.Scan(src, rel)
+		}
 		if r.Lock && pubs != nil {
 			if err := lockOne(src, rel, *out, pubs); err != nil {
 				return fmt.Errorf("%s: %w", pdfcheck.Clean(rel), err)
@@ -68,6 +83,31 @@ func scanCmd(args []string) error {
 	}
 	printScan(results, pubs != nil, *out)
 	return nil
+}
+
+// pdfTexts reads the text of every PDF under src in one helper run. If
+// the helper can't run (no Python or pypdf), PDFs are reported unreadable
+// and so get locked, with one warning instead of one per file.
+func pdfTexts(src, out, python string) (map[string]intake.PDFText, error) {
+	var paths []string
+	err := eachFile(src, out, false, func(p, rel string) error {
+		if strings.EqualFold(filepath.Ext(rel), ".pdf") {
+			paths = append(paths, p)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	texts, err := intake.PDFTexts(context.Background(), python, paths)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: can't read PDF text: %v\nThe %d PDFs will be treated as unreadable and protected.\n", err, len(paths))
+		texts = map[string]intake.PDFText{}
+		for _, p := range paths {
+			texts[p] = intake.PDFText{Error: "PDF text not available (" + err.Error() + ")"}
+		}
+	}
+	return texts, nil
 }
 
 func lockOne(src, rel, out string, pubs []hpke.PublicKey) error {

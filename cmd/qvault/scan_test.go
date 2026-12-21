@@ -3,8 +3,11 @@ package main
 import (
 	"archive/zip"
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -61,7 +64,7 @@ Bring comfortable shoes and your team jersey.`)
 		t.Fatalf("scan failed:\n%s", out)
 	}
 	var res []intake.Result
-	if err := json.Unmarshal([]byte(out), &res); err != nil {
+	if err := json.Unmarshal(jsonPart(out), &res); err != nil {
 		t.Fatalf("bad JSON: %v\n%s", err, out)
 	}
 	got := map[string]intake.Result{}
@@ -111,4 +114,87 @@ Bring comfortable shoes and your team jersey.`)
 	if err != nil || !strings.Contains(string(b), "Net pay 65,300") {
 		t.Fatalf("unlocked payslip: %q, %v", b, err)
 	}
+}
+
+// writePDF makes a minimal one-page PDF whose text pypdf can extract.
+func writePDF(t *testing.T, path string, lines ...string) {
+	t.Helper()
+	content := "BT /F1 11 Tf 14 TL 50 780 Td\n"
+	for _, l := range lines {
+		content += "(" + l + ") Tj T*\n"
+	}
+	content += "ET"
+	objs := []string{
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+		fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", len(content), content),
+	}
+	b := "%PDF-1.4\n"
+	offsets := make([]int, len(objs))
+	for i, o := range objs {
+		offsets[i] = len(b)
+		b += fmt.Sprintf("%d 0 obj\n%s\nendobj\n", i+1, o)
+	}
+	xref := len(b)
+	b += fmt.Sprintf("xref\n0 %d\n0000000000 65535 f \n", len(objs)+1)
+	for _, off := range offsets {
+		b += fmt.Sprintf("%010d 00000 n \n", off)
+	}
+	b += fmt.Sprintf("trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, xref)
+	write(t, path, b)
+}
+
+func TestScanPDF(t *testing.T) {
+	py := os.Getenv("QVAULT_PYTHON")
+	if py == "" {
+		py = filepath.Join("..", "..", ".venv", "bin", "python")
+		if runtime.GOOS == "windows" {
+			py = filepath.Join("..", "..", ".venv", "Scripts", "python.exe")
+		}
+		py, _ = filepath.Abs(py)
+	}
+	if exec.Command(py, "-c", "import pypdf").Run() != nil {
+		t.Skip("no Python with pypdf (set QVAULT_PYTHON or create .venv)")
+	}
+	dir := t.TempDir()
+	writePDF(t, filepath.Join(dir, "docs", "payslip.pdf"),
+		"Acme Infotech Pvt Ltd",
+		"Salary slip for the month of March 2026",
+		"Employee name: Ravi Kumar   Employee ID: AC10234",
+		"Earnings: Basic 45,000  HRA 18,000  Special allowance 12,000",
+		"Deductions: Provident fund 5,400  Professional tax 200  TDS 4,100",
+		"Net pay 65,300   PAN ABCPK1234F")
+	write(t, filepath.Join(dir, "docs", "broken.pdf"), "%PDF-1.7 this is not really a PDF")
+
+	out, code := runEnv(t, dir, nil, "scan", "-json", "-python", py, "docs")
+	if code != 0 {
+		t.Fatalf("scan failed:\n%s", out)
+	}
+	var res []intake.Result
+	if err := json.Unmarshal(jsonPart(out), &res); err != nil {
+		t.Fatalf("bad JSON: %v\n%s", err, out)
+	}
+	if len(res) != 2 || res[1].File != "payslip.pdf" || res[1].Type != "payslip" || !res[1].Lock ||
+		intake.Summary(res[1].Personal) != "PAN x1" {
+		t.Fatalf("payslip PDF: %+v", res)
+	}
+	if res[0].File != "broken.pdf" || !res[0].Lock || res[0].Error == "" {
+		t.Fatalf("broken PDF must be locked as unreadable: %+v", res[0])
+	}
+
+	// Without pypdf, PDFs are protected and one warning is printed.
+	out, code = runEnv(t, dir, nil, "scan", "-python", filepath.Join(dir, "no-such-python"), "docs")
+	if code != 0 || strings.Count(out, "can't read PDF text") != 1 || !strings.Contains(out, "2 sensitive (lock)") {
+		t.Fatalf("scan without Python:\n%s", out)
+	}
+}
+
+// jsonPart drops warnings printed before the JSON (runEnv mixes stderr in).
+func jsonPart(out string) []byte {
+	if i := strings.Index(out, "[\n"); i >= 0 {
+		return []byte(out[i:])
+	}
+	return []byte(out)
 }
