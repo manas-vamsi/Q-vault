@@ -57,7 +57,7 @@ jobs:
         run: |
           docker run --rm qvault:test version
           test "$(docker run --rm --entrypoint id qvault:test -u)" != 0
-          docker run --rm --entrypoint /opt/pyhanko/bin/python qvault:test -c "import pyhanko; print('pyHanko', pyhanko.__version__)"
+          docker run --rm --entrypoint /opt/pyhanko/bin/python qvault:test -c "import importlib.metadata as m, pyhanko; print('pyHanko', m.version('pyHanko'))"
       - name: Keys and a sealed-free round trip work inside the image
         run: |
           mkdir -p work && chmod 777 work
