@@ -41,7 +41,9 @@ func TestCrashDuringSeal(t *testing.T) {
 	verifyChain := []string{"verify-chain", "-pub", filepath.Join("keys", "qvault.pub"), "-chain", chain, "-tsa-roots", "tsa-roots"}
 
 	killed := 0
-	for _, ms := range []int{20, 60, 120, 250, 400, 700, 1000} {
+	// 0 means: kill the moment the chain lock is taken (the worst moment: a
+	// lock left behind must not block the next seal).
+	for _, ms := range []int{0, 20, 60, 120, 250, 400, 700, 1000} {
 		delay := time.Duration(ms) * time.Millisecond
 		cmd := exec.Command(bin, sealArgs...)
 		cmd.Dir = dir
@@ -50,9 +52,26 @@ func TestCrashDuringSeal(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() { done <- cmd.Wait() }()
+		kill := time.After(delay)
+		if ms == 0 {
+			locked := make(chan time.Time)
+			kill = locked
+			go func() {
+				for {
+					if _, err := os.Stat(chain + ".lock"); err == nil {
+						close(locked)
+						return
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}()
+		}
 		select {
-		case <-done: // finished before the kill: fine, nothing to damage
-		case <-time.After(delay):
+		case err := <-done: // finished before the kill: it must have succeeded
+			if err != nil {
+				t.Fatalf("seal after earlier kills failed (delay %v): %v", delay, err)
+			}
+		case <-kill:
 			cmd.Process.Kill()
 			<-done
 			killed++
@@ -100,5 +119,5 @@ func TestCrashDuringSeal(t *testing.T) {
 	if out, code := run(t, dir, verifyChain...); code != 0 {
 		t.Fatalf("chain does not verify after recovery:\n%s", out)
 	}
-	t.Logf("killed %d of 7 seal runs; no wrong proof, chain recovered", killed)
+	t.Logf("killed %d of 8 seal runs; no wrong proof, chain recovered", killed)
 }
