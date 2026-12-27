@@ -238,6 +238,20 @@ QVAULT_VERIFY=1 go test -run Verif ./internal/seal/ ./internal/lock/   # exhaust
 
 ---
 
+## Activity log (who did what, from where)
+
+Set `QVAULT_AUDIT_DIR` to a folder (machine-wide) and every `qvault` run records who ran it, on which machine, from which address (including SSH or remote-desktop origin), what it did and whether it worked. Each opened file is recorded with the key that opened it.
+
+- **Tamper-evident:** each line carries the hash of the line before it, so an edited, removed or added line shows.
+- **Sealed:** `qvault audit checkpoint -tsa URL` seals how far every log file has got, with the same quantum-safe seal as documents. A log file deleted or cut short afterwards shows in `qvault audit verify`. Run it on a schedule and keep a copy of the log folder off the machine.
+- **No log, no access:** if the log can't be written, `unlock`, `share`, `revoke` and `protect-key` refuse to run.
+- **Alerts:** `qvault audit alerts` reports repeated failures (passphrase guessing, a key without access), mass unlocking, access outside working hours, documents that fail verification and log tampering. It exits 1 when there are alerts, and `-json` feeds a monitoring system. A flood of attempts gives one alert, not thousands.
+- **Your SIEM:** the log is plain JSON lines, one file per run, which Splunk, Sentinel, Wazuh and similar agents read directly.
+
+The log holds names and network addresses, which are personal data: it stays on your machines (Q-Vault never receives it), and you decide how long to keep it.
+
+Limit: someone with full control of the machine can stop logging before acting, or delete everything written since the last checkpoint. Frequent checkpoints and an off-machine copy shrink that window.
+
 ## How it is tested
 
 Every change runs all of this in CI, on Linux and Windows:

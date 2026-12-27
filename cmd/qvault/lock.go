@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/manas-vamsi/Q-vault/internal/audit"
 	"github.com/manas-vamsi/Q-vault/internal/lock"
 	"github.com/manas-vamsi/Q-vault/internal/pdfcheck"
 	"github.com/manas-vamsi/Q-vault/internal/seal"
@@ -124,6 +125,7 @@ func unlockCmd(args []string) error {
 		}
 		ak, authorID = pub, pub.KeyID()
 	}
+	keyID := lock.KeyID(k.PublicKey())
 	var unchecked atomic.Int64 // files with an author signature nobody checked
 	var n atomic.Int64
 	err = eachFile(fs.Arg(0), *out, true, func(src, rel string) error {
@@ -150,9 +152,11 @@ func unlockCmd(args []string) error {
 			if op.AuthorID != nil && !op.Verified {
 				unchecked.Add(1)
 			}
-			return nil
+			// On disk before the opened file becomes visible: no log, no access.
+			return auditEvent(audit.Event{Action: "unlock-file", Target: rel, Result: audit.OK, Key: keyID})
 		})
 		if err != nil {
+			auditEvent(audit.Event{Action: "unlock-file", Target: rel, Result: audit.Fail, Detail: pdfcheck.Clean(err.Error()), Key: keyID}) //nolint:errcheck // already failing
 			return fmt.Errorf("%s: %w", pdfcheck.Clean(rel), err)
 		}
 		return nil

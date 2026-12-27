@@ -48,6 +48,14 @@ const usage = `qvault - quantum-safe document sealing
   qvault revoke [-key lock.key] -keep a.pub[,b.pub] [-sign qvault.key] <file.qvlock|folder>
   (lock also takes -sign qvault.key; unlock takes -author qvault.pub)
 
+  Activity log (on when QVAULT_AUDIT_DIR is set: every run records who, where, what):
+  qvault audit verify [-dir D] [-pub qvault.pub] [-tsa-roots certs/]
+                                                       check no log line or file was edited, cut or deleted
+  qvault audit checkpoint [-dir D] [-key qvault.key] -tsa URL
+                                                       seal how far every log file has got (run regularly)
+  qvault audit alerts [-dir D] [-since 24h] [-hours 8-20] [-fail-burst 5] [-unlock-burst 100] [-json]
+                                                       suspicious patterns; exits 1 if there are any
+
   qvault version                                       print the version
 `
 
@@ -55,6 +63,10 @@ func main() {
 	if len(os.Args) < 2 {
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
+	}
+	if err := startAudit(os.Args[1], os.Args[2:]); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
 	}
 	var err error
 	switch os.Args[1] {
@@ -84,12 +96,15 @@ func main() {
 		err = revokeCmd(os.Args[2:])
 	case "share":
 		err = shareCmd(os.Args[2:])
+	case "audit":
+		err = auditCmd(os.Args[2:])
 	case "version", "-version", "--version":
 		fmt.Println("qvault", version)
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
+	finishAudit(os.Args[1], err)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
@@ -224,29 +239,27 @@ func verifyChain(args []string) error {
 	}
 	rep, err := seal.VerifyChain(pub, *chain, roots)
 	if err != nil {
-		fmt.Println("CHAIN BROKEN:", err)
-		os.Exit(1)
+		failExit("CHAIN BROKEN:", err)
 	}
 	fmt.Printf("CHAIN OK: %d batches, all linked and signed (%d with trusted timestamps)\n", rep.Seals, rep.Timestamps)
 	fmt.Printf("Chain head: %x\n", rep.Head)
 	if _, err := os.Stat(*anchors); err != nil {
 		fmt.Println("WARNING: no public-log receipts found, so this chain is not publicly fixed (run: qvault publish)")
 		if *requireLog {
-			os.Exit(1)
+			return fmt.Errorf("chain is not fully published in the public log (-require-public-log)")
 		}
 		return nil
 	}
 	ar, err := seal.VerifyAnchors(*chain, *anchors, rekor.PublicKey())
 	if err != nil {
-		fmt.Println("CHAIN BROKEN:", err)
-		os.Exit(1)
+		failExit("CHAIN BROKEN:", err)
 	}
 	fmt.Printf("Public log: OK, %d receipts; batches #0-#%d were fixed in the public log by %s\n",
 		ar.Anchors, ar.LastSeq, ar.LastTime.Format(time.RFC3339))
 	if uint64(rep.Seals-1) > ar.LastSeq {
 		fmt.Printf("WARNING: batches after #%d are not published yet (run: qvault publish)\n", ar.LastSeq)
 		if *requireLog {
-			os.Exit(1)
+			return fmt.Errorf("chain is not fully published in the public log (-require-public-log)")
 		}
 	}
 	fmt.Println("Tip: keep a copy of the anchors file or chain head somewhere else (e.g. with an auditor).")
@@ -318,8 +331,7 @@ func verify(args []string) error {
 	}
 	p, ts, err := seal.VerifyFile(pub, fs.Arg(0), fs.Arg(1), roots)
 	if err != nil {
-		fmt.Println("INVALID:", err)
-		os.Exit(1)
+		failExit("INVALID:", err)
 	}
 	fmt.Printf("VALID: file is unchanged since %s (trusted timestamp by %s); quantum-safe seal is genuine\n",
 		ts.Time.Format(time.RFC3339), ts.TSA)
@@ -346,12 +358,10 @@ func checkInChain(pub *seal.PublicKey, roots *x509.CertPool, p *seal.Proof, chai
 		return
 	}
 	if _, err := seal.VerifyChain(pub, chain, roots); err != nil {
-		fmt.Println("INVALID: chain broken:", err)
-		os.Exit(1)
+		failExit("INVALID: chain broken:", err)
 	}
 	if err := seal.ChainHas(chain, &p.Seal); err != nil {
-		fmt.Println("INVALID:", err)
-		os.Exit(1)
+		failExit("INVALID:", err)
 	}
 	if _, err := os.Stat(anchors); err != nil {
 		fmt.Printf("Batch #%d is in the chain (no public-log receipts found)\n", p.Seal.Seq)
@@ -359,8 +369,7 @@ func checkInChain(pub *seal.PublicKey, roots *x509.CertPool, p *seal.Proof, chai
 	}
 	ar, err := seal.VerifyAnchors(chain, anchors, rekor.PublicKey())
 	if err != nil {
-		fmt.Println("INVALID: chain broken:", err)
-		os.Exit(1)
+		failExit("INVALID: chain broken:", err)
 	}
 	if at, ok := ar.PublicSince(p.Seal.Seq); ok {
 		fmt.Printf("Batch #%d is in the chain and was fixed in the public log by %s\n", p.Seal.Seq, at.Format(time.RFC3339))
