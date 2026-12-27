@@ -17,7 +17,7 @@ import (
 
 const testChunk = 64 // small chunks so tests cover many-chunk files
 
-func key(t *testing.T) hpke.PrivateKey {
+func key(t testing.TB) hpke.PrivateKey {
 	t.Helper()
 	k, err := GenerateKey()
 	if err != nil {

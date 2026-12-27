@@ -37,14 +37,14 @@ type Options struct {
 }
 
 // New starts a well-formed fake TSA that is stopped when the test ends.
-func New(t *testing.T) *Server { return NewWithOptions(t, Options{}) }
+func New(t testing.TB) *Server { return NewWithOptions(t, Options{}) }
 
 // NewWithoutEKU starts a fake TSA whose certificate lacks the time-stamping
 // usage, which verifiers must reject.
-func NewWithoutEKU(t *testing.T) *Server { return NewWithOptions(t, Options{NoEKU: true}) }
+func NewWithoutEKU(t testing.TB) *Server { return NewWithOptions(t, Options{NoEKU: true}) }
 
 // NewWithOptions starts a fake TSA shaped by o.
-func NewWithOptions(t *testing.T, o Options) *Server {
+func NewWithOptions(t testing.TB, o Options) *Server {
 	t.Helper()
 	now := func() time.Time { return time.Now().Add(o.Offset) }
 	notAfter := o.NotAfter
@@ -97,7 +97,7 @@ func NewWithOptions(t *testing.T, o Options) *Server {
 	return &Server{URL: srv.URL, Roots: roots, RootPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw}), Now: now}
 }
 
-func mustCert(t *testing.T, tmpl, parent *x509.Certificate, pub, signer any) *x509.Certificate {
+func mustCert(t testing.TB, tmpl, parent *x509.Certificate, pub, signer any) *x509.Certificate {
 	t.Helper()
 	if parent == nil {
 		parent = tmpl

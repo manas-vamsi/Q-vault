@@ -14,7 +14,7 @@ import (
 
 // sealFolder seals dir with a fake TSA and returns the public key and the
 // proof folder. Files are created from the map (relative path -> content).
-func sealFolder(t *testing.T, files map[string][]byte) (pub *PublicKey, docs, proofs string, res []Sealed, err error) {
+func sealFolder(t testing.TB, files map[string][]byte) (pub *PublicKey, docs, proofs string, res []Sealed, err error) {
 	t.Helper()
 	k, _ := GenerateKey()
 	client, roots := newTSA(t)

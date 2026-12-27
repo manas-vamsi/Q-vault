@@ -29,7 +29,7 @@ func verifyT(pub *PublicKey, file, proof string) (*Proof, error) {
 }
 
 // newTSA starts a fake TSA and returns a client for it plus its roots.
-func newTSA(t *testing.T) (tsa.Client, *x509.CertPool) {
+func newTSA(t testing.TB) (tsa.Client, *x509.CertPool) {
 	srv := tsatest.New(t)
 	return tsa.Client{URL: srv.URL, Roots: srv.Roots}, srv.Roots
 }

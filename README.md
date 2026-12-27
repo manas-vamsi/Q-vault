@@ -238,6 +238,20 @@ QVAULT_VERIFY=1 go test -run Verif ./internal/seal/ ./internal/lock/   # exhaust
 
 ---
 
+## How it is tested
+
+Every change runs all of this in CI, on Linux and Windows:
+
+- **Unit and end-to-end tests** of every command, including the sales demos.
+- **NIST test vectors:** ML-DSA-87, SLH-DSA-SHA2-128s and ML-KEM-1024 against NIST's official ACVP cases (`internal/acvp`), including the cases built to fail.
+- **Independent proof check:** `tools/independent_verify.py` re-checks proofs from the standards with different code: asn1crypto for RFC 4998, and the OpenSSL 3.5+ command line for the RFC 3161 timestamp and both post-quantum signatures. It must accept genuine and renewed proofs and reject a changed file, a forged signature and the wrong key.
+- **Fuzzing:** proof files, locked files, key files, HSM key addresses and the personal-data rules get random, mangled input. A crash, a mangled proof that verifies, a tampered locked file that opens to different content, or a personal number shown unmasked fails the build.
+- **Crash test:** `qvault seal` is killed at different moments; no leftover proof may verify for the wrong content, and the chain must recover.
+- **Scale test:** sealing, verifying, locking and unlocking 2,000 files, with time budgets and a results table. Run bigger with `QVAULT_SCALE_FILES=1000000 go test ./cmd/qvault -run Scale -v -timeout 6h`.
+- **Security scans:** govulncheck (known vulnerabilities in code we actually call) and CodeQL.
+
+Not done yet: an external cryptographic audit and a penetration test by an independent firm.
+
 ## Roadmap
 
 - [x] **MVP:** `qvault keygen`, `qvault seal <folder>` and `qvault verify <file> <proof>`, with Merkle batching and hybrid SLH-DSA + ML-DSA root signatures
