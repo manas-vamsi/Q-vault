@@ -47,6 +47,10 @@ jobs:
           QVAULT_REQUIRE_INDEPENDENT: "1" # fail, don't skip, if OpenSSL can't check our signatures
         run: |
           if [ "$RUNNER_OS" = Linux ]; then go test -race -count=1 ./...; else go test -count=1 ./...; fi
+      - name: Performance (10,000 files; fails on a big slowdown, table in the job summary)
+        env:
+          QVAULT_SCALE_FILES: "10000"
+        run: go test -count=1 -run '^TestScale$' -v ./cmd/qvault
       - name: Browser verifier still builds
         run: GOOS=js GOARCH=wasm go build -o "$RUNNER_TEMP/verify.wasm" ./cmd/verifywasm
 

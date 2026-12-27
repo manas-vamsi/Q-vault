@@ -43,7 +43,9 @@ func TestScale(t *testing.T) {
 	mustRun(t, dir, "lock-keygen", "-no-passphrase", "-dir", "keys")
 
 	// Budgets: generous per-file allowances (slow CI disks, antivirus) plus a fixed start-up cost.
-	perFile := func(ms float64) time.Duration { return time.Duration(float64(files)*ms*float64(time.Millisecond)) + 20*time.Second }
+	perFile := func(ms float64) time.Duration {
+		return time.Duration(float64(files)*ms*float64(time.Millisecond)) + 20*time.Second
+	}
 	type step struct {
 		name   string
 		args   []string
