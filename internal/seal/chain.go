@@ -16,25 +16,27 @@ import (
 // is ~20-60 KB).
 const maxChainLine = 4 << 20
 
-// chainLog is the append-only file of seals (one JSON seal per line). A
-// lock file keeps two seal runs from forking the chain.
+// chainLog is the append-only file of seals (one JSON seal per line). An
+// operating-system lock on <chain>.lock keeps two seal runs from forking the
+// chain. The OS releases it when the process ends, so a crash or kill never
+// leaves the chain stuck. The lock file itself stays: deleting it would let
+// a waiting process lock the old file while a third locks a new one.
 type chainLog struct {
 	path string
-	lock string
+	lock *os.File
 	last *Seal
 }
 
 func openChain(path string) (*chainLog, error) {
-	lock := path + ".lock"
-	f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if errors.Is(err, os.ErrExist) {
-		return nil, fmt.Errorf("%s exists: another seal is running (if not, a crash left it; delete it and retry)", lock)
-	}
+	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("lock chain: %w", err)
 	}
-	f.Close()
-	c := &chainLog{path: path, lock: lock}
+	if err := tryLock(f); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("another seal is running on chain %s (wait for it to finish)", path)
+	}
+	c := &chainLog{path: path, lock: f}
 	seals, err := readChain(path)
 	if err != nil {
 		c.close()
@@ -78,7 +80,7 @@ func (c *chainLog) append(s Seal) error {
 	return nil
 }
 
-func (c *chainLog) close() { os.Remove(c.lock) }
+func (c *chainLog) close() { c.lock.Close() }
 
 func readChain(path string) ([]Seal, error) {
 	f, err := os.Open(path)

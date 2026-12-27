@@ -72,10 +72,20 @@ func TestChainLockBlocksSecondSealer(t *testing.T) {
 	docs := t.TempDir()
 	os.WriteFile(filepath.Join(docs, "a.txt"), []byte("a"), 0o644)
 	chain := filepath.Join(t.TempDir(), "qvault.chain")
-	os.WriteFile(chain+".lock", nil, 0o600)
-	_, err := SealDir(context.Background(), k, docs, filepath.Join(t.TempDir(), "p"), Options{ChainFile: chain})
+	running, err := openChain(chain) // a seal in progress
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = SealDir(context.Background(), k, docs, filepath.Join(t.TempDir(), "p"), Options{ChainFile: chain})
 	if err == nil || !strings.Contains(err.Error(), "another seal is running") {
 		t.Fatalf("got %v", err)
+	}
+	// Once it ends (or dies: the OS drops the lock), the leftover lock file
+	// must not block the next seal.
+	running.close()
+	client, _ := newTSA(t)
+	if _, err := SealDir(context.Background(), k, docs, filepath.Join(t.TempDir(), "p"), Options{TSA: client, ChainFile: chain}); err != nil {
+		t.Fatalf("seal after the lock was released: %v", err)
 	}
 }
 

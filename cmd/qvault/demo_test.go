@@ -1,10 +1,8 @@
 package main
 
 import (
-	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -16,17 +14,7 @@ import (
 // break. The script itself checks that today's PDF check accepts both deeds
 // and that Q-Vault accepts only the genuine one.
 func TestForgedDeedDemo(t *testing.T) {
-	py := os.Getenv("QVAULT_PYTHON")
-	if py == "" {
-		py = filepath.Join("..", "..", ".venv", "bin", "python")
-		if runtime.GOOS == "windows" {
-			py = filepath.Join("..", "..", ".venv", "Scripts", "python.exe")
-		}
-		py, _ = filepath.Abs(py) // the demo runs in a temp dir
-	}
-	if exec.Command(py, "-c", "import pyhanko").Run() != nil {
-		t.Skip("no Python with pyHanko (set QVAULT_PYTHON or create .venv)")
-	}
+	py := venvPython(t, "pyhanko")
 	dir := t.TempDir()
 	srv := tsatest.New(t)
 	write(t, filepath.Join(dir, "tsa-roots", "root.pem"), string(srv.RootPEM))
@@ -49,17 +37,7 @@ func TestForgedDeedDemo(t *testing.T) {
 // TestHRDemo runs demo/hr_records_demo.py (scan, lock, seal, a disputed
 // offer letter, HR unlock) against a local timestamp service.
 func TestHRDemo(t *testing.T) {
-	py := os.Getenv("QVAULT_PYTHON")
-	if py == "" {
-		py = filepath.Join("..", "..", ".venv", "bin", "python")
-		if runtime.GOOS == "windows" {
-			py = filepath.Join("..", "..", ".venv", "Scripts", "python.exe")
-		}
-		py, _ = filepath.Abs(py)
-	}
-	if exec.Command(py, "-c", "import pyhanko, pypdf").Run() != nil {
-		t.Skip("no Python with pyHanko and pypdf (set QVAULT_PYTHON or create .venv)")
-	}
+	py := venvPython(t, "pyhanko", "pypdf")
 	dir := t.TempDir()
 	srv := tsatest.New(t)
 	write(t, filepath.Join(dir, "tsa-roots", "root.pem"), string(srv.RootPEM))

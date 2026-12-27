@@ -41,9 +41,16 @@ jobs:
           if [ -d .venv/Scripts ]; then pip=.venv/Scripts/pip; else pip=.venv/bin/pip; fi
           "$pip" install -r requirements.txt
       - run: go vet ./...
+      - run: openssl version # the independent proof check needs 3.5+ (ML-DSA, SLH-DSA)
       - name: Tests (race detector on Linux)
+        env:
+          QVAULT_REQUIRE_INDEPENDENT: "1" # fail, don't skip, if OpenSSL can't check our signatures
         run: |
           if [ "$RUNNER_OS" = Linux ]; then go test -race -count=1 ./...; else go test -count=1 ./...; fi
+      - name: Performance (10,000 files; fails on a big slowdown, table in the job summary)
+        env:
+          QVAULT_SCALE_FILES: "10000"
+        run: go test -count=1 -run '^TestScale$' -v ./cmd/qvault
       - name: Browser verifier still builds
         run: GOOS=js GOARCH=wasm go build -o "$RUNNER_TEMP/verify.wasm" ./cmd/verifywasm
 
@@ -67,6 +74,32 @@ jobs:
           docker run --rm -v "$PWD/work:/work" qvault:test unlock qvault-locked
           # Opened files are owner-only (0600), so compare as the image's user.
           docker run --rm -v "$PWD/work:/work" --entrypoint cmp qvault:test note.txt qvault-unlocked/note.txt
+
+  fuzz:
+    name: Fuzzing (hostile files)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # Each parser that reads outside input gets random, mangled input for a
+      # while. A crash or a broken security property fails the job, and the
+      # failing input is uploaded so it can be added to testdata/fuzz.
+      - name: Fuzz each target
+        run: |
+          for t in ers:FuzzUnmarshal seal:FuzzVerifyEvidence seal:FuzzParsePublicKey lock:FuzzDecrypt \
+                   pkcs11:FuzzParseURI intake:FuzzFindPersonal; do
+            pkg=${t%%:*}; fn=${t#*:}
+            echo "::group::$fn"
+            go test -run '^$' -fuzz "^$fn\$" -fuzztime 45s "./internal/$pkg"
+            echo "::endgroup::"
+          done
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-failures
+          path: internal/*/testdata/fuzz/
 
   vulnerabilities:
     name: Known vulnerabilities (govulncheck)

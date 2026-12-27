@@ -5,9 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -147,17 +145,7 @@ func writePDF(t *testing.T, path string, lines ...string) {
 }
 
 func TestScanPDF(t *testing.T) {
-	py := os.Getenv("QVAULT_PYTHON")
-	if py == "" {
-		py = filepath.Join("..", "..", ".venv", "bin", "python")
-		if runtime.GOOS == "windows" {
-			py = filepath.Join("..", "..", ".venv", "Scripts", "python.exe")
-		}
-		py, _ = filepath.Abs(py)
-	}
-	if exec.Command(py, "-c", "import pypdf").Run() != nil {
-		t.Skip("no Python with pypdf (set QVAULT_PYTHON or create .venv)")
-	}
+	py := venvPython(t, "pypdf")
 	dir := t.TempDir()
 	writePDF(t, filepath.Join(dir, "docs", "payslip.pdf"),
 		"Acme Infotech Pvt Ltd",

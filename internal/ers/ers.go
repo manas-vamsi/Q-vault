@@ -114,6 +114,11 @@ func Unmarshal(der []byte) (Record, error) {
 		if a := ats.DigestAlgorithm.Algorithm; len(a) != 0 && !a.Equal(oidSHA384) {
 			return Record{}, fmt.Errorf("hash algorithm %v not supported (want SHA-384)", a)
 		}
+		// The timestamp is a CMS ContentInfo, i.e. a SEQUENCE. Without this
+		// check a misplaced [1] attribute set could land in TimeStamp.
+		if ts := ats.TimeStamp; ts.Class != asn1.ClassUniversal || ts.Tag != asn1.TagSequence || !ts.IsCompound {
+			return Record{}, errors.New("archive timestamp's timestamp is not a SEQUENCE")
+		}
 		st := Stamp{ReducedHashtree: ats.ReducedHashtree, TimeStamp: ats.TimeStamp.FullBytes}
 		for _, a := range ats.Attributes {
 			if string(a.Type.FullBytes) != string(SealAttrOID) {
