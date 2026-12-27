@@ -83,6 +83,69 @@ func TestAuditFlow(t *testing.T) {
 	os.Remove(victim) // hiding a whole run: only the sealed checkpoint can show this
 	q(1, "deleted after checkpoint", "audit", "verify", "-pub", "keys/qvault.pub", "-tsa-roots", "tsa-roots")
 	q(1, "log-tampered", "audit", "alerts", "-hours", "0-24")
+	// The next scheduled checkpoint must not bless the deletion.
+	q(1, "refusing to checkpoint", "audit", "checkpoint", "-key", "keys/qvault.key", "-tsa", srv.URL, "-tsa-roots", "tsa-roots")
+	q(1, "deleted after checkpoint", "audit", "verify", "-pub", "keys/qvault.pub", "-tsa-roots", "tsa-roots")
+}
+
+// Removing checkpoints (to cut the log back unnoticed) shows: the checkpoint
+// chain next to the key says how many there must be.
+func TestAuditMissingCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	srv := tsatest.New(t)
+	write(t, filepath.Join(dir, "tsa-roots", "root.pem"), string(srv.RootPEM))
+	logDir := filepath.Join(dir, "activity")
+	env := []string{auditDirEnv + "=" + logDir}
+	q := func(wantCode int, want string, args ...string) {
+		t.Helper()
+		out, code := runEnv(t, dir, env, args...)
+		if code != wantCode || !strings.Contains(out, want) {
+			t.Fatalf("qvault %v: exit %d (want %d), want %q in:\n%s", args, code, wantCode, want, out)
+		}
+	}
+	verify := []string{"audit", "verify", "-pub", "keys/qvault.pub", "-tsa-roots", "tsa-roots"}
+	checkpoint := []string{"audit", "checkpoint", "-key", "keys/qvault.key", "-tsa", srv.URL, "-tsa-roots", "tsa-roots"}
+	q(0, "", "keygen", "-no-passphrase", "-dir", mkdir(t, dir, "keys"))
+	q(0, "0 checkpoints", verify...)
+	q(0, "Checkpoint sealed", checkpoint...)
+	q(0, "Checkpoint sealed", checkpoint...)
+	q(0, "2 checkpoints", verify...)
+	entries, _ := os.ReadDir(filepath.Join(logDir, "checkpoints"))
+	newest := filepath.Join(logDir, "checkpoints", entries[len(entries)-1].Name())
+	kept := filepath.Join(dir, "kept")
+	if err := os.Rename(newest, kept); err != nil {
+		t.Fatal(err)
+	}
+	q(1, "1 of 2 sealed checkpoints are missing", verify...)
+	os.RemoveAll(filepath.Join(logDir, "checkpoints"))
+	q(1, "2 of 2 sealed checkpoints are missing", verify...)
+	// A checkpoint sealed by the same key but outside the chain doesn't count.
+	os.Rename(filepath.Join(dir, "keys", auditChainFile), filepath.Join(dir, "chain.bak"))
+	os.MkdirAll(filepath.Join(logDir, "checkpoints"), 0o755)
+	os.Rename(kept, newest)
+	q(1, "checkpoint chain", verify...)
+}
+
+// Passwords typed into arguments never reach the log.
+func TestAuditRedactsSecrets(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "docs", "a.txt"), "a")
+	logDir := filepath.Join(dir, "activity")
+	runEnv(t, dir, []string{auditDirEnv + "=" + logDir}, "seal", "-key", "none.key", "-tsa", "https://ravi:hunter2@tsa.example/stamp", "docs")
+	runEnv(t, dir, []string{auditDirEnv + "=" + logDir}, "keygen", "-dir", "k", "-pkcs11", "pkcs11:token=t;object=o?pin-value=4321")
+	names, _ := audit.Files(logDir)
+	if len(names) != 2 {
+		t.Fatalf("log files: %v", names)
+	}
+	for _, n := range names {
+		b, _ := os.ReadFile(filepath.Join(logDir, filepath.FromSlash(n)))
+		if strings.Contains(string(b), "hunter2") || strings.Contains(string(b), "4321") {
+			t.Fatalf("secret in the log:\n%s", b)
+		}
+		if !strings.Contains(string(b), "***") {
+			t.Fatalf("nothing redacted in:\n%s", b)
+		}
+	}
 }
 
 // No log, no access: if the activity log can't be written, files are not opened.

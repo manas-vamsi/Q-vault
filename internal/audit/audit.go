@@ -11,6 +11,7 @@ package audit
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
@@ -93,11 +94,11 @@ func (l *Log) Path() string { return l.path }
 // action must not go ahead (no log, no access).
 func (l *Log) Write(e Event) error {
 	e.Host, e.User, e.IPs, e.Remote, e.PID = l.id.Host, l.id.User, l.id.IPs, l.id.Remote, l.id.PID
-	e.Target, e.Detail = cut(e.Target), cut(e.Detail)
+	e.Action, e.Target, e.Detail, e.Key = cut(e.Action), cut(e.Target), cut(e.Detail), cut(e.Key)
 	l.mu.Lock()
-	if l.err != nil {
+	if dead := l.err; dead != nil {
 		l.mu.Unlock()
-		return l.err
+		return dead
 	}
 	e.Seq, e.Prev = l.seq, l.prev
 	e.Time = time.Now().UTC().Format(time.RFC3339Nano)
@@ -106,9 +107,10 @@ func (l *Log) Write(e Event) error {
 		_, err = l.f.Write(append(line, '\n'))
 	}
 	if err != nil {
-		l.err = fmt.Errorf("audit log %s: %w", l.path, err)
+		err = fmt.Errorf("audit log %s: %w", l.path, err)
+		l.err = err
 		l.mu.Unlock()
-		return l.err
+		return err
 	}
 	l.seq++
 	l.prev = lineHash(line)
@@ -134,10 +136,11 @@ func (l *Log) syncTo(n uint64) error {
 		return dead
 	}
 	if err := l.f.Sync(); err != nil {
+		err = fmt.Errorf("audit log %s: %w", l.path, err)
 		l.mu.Lock()
-		l.err = fmt.Errorf("audit log %s: %w", l.path, err)
+		l.err = err
 		l.mu.Unlock()
-		return l.err
+		return err
 	}
 	l.synced = upTo
 	return nil
@@ -159,8 +162,7 @@ func cut(s string) string {
 }
 
 // identity describes who is running qvault, where, and from where.
-func identity() Event {
-	var e Event
+func identity() (e Event) {
 	e.Host, _ = os.Hostname()
 	if u, err := user.Current(); err == nil {
 		e.User = u.Username
@@ -173,6 +175,7 @@ func identity() Event {
 			}
 		}
 	}
+	defer func() { e.Host, e.User, e.Remote = cut(e.Host), cut(e.User), cut(e.Remote) }()
 	if ssh := os.Getenv("SSH_CLIENT"); ssh != "" { // "<client ip> <client port> <server port>"
 		e.Remote = "ssh:" + strings.Fields(ssh)[0]
 	} else if strings.HasPrefix(strings.ToUpper(os.Getenv("SESSIONNAME")), "RDP-") {
@@ -191,14 +194,25 @@ type FileState struct {
 // ErrBroken marks a log file whose chain does not hold.
 var ErrBroken = errors.New("audit log chain broken")
 
+// ErrCutOff marks a file whose last line was never finished: the run was
+// killed mid-write. The lines before it are intact (and returned). It is a
+// note, not tampering: cutting a line a checkpoint covers shows there.
+var ErrCutOff = errors.New("last line is incomplete (the run was interrupted)")
+
 // ReadFile checks one log file's chain and returns its events and state.
-// A cut-off last line (a crash mid-write) is reported, not skipped.
 func ReadFile(path string) ([]Event, FileState, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, FileState{}, err
 	}
 	defer f.Close()
+	cutOff := false
+	if fi, err := f.Stat(); err == nil && fi.Size() > 0 {
+		last := make([]byte, 1)
+		if _, err := f.ReadAt(last, fi.Size()-1); err == nil && last[0] != '\n' {
+			cutOff = true
+		}
+	}
 	var (
 		evs  []Event
 		st   FileState
@@ -206,8 +220,13 @@ func ReadFile(path string) ([]Event, FileState, error) {
 	)
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 4096), maxLine)
-	for sc.Scan() {
-		line := sc.Bytes()
+	more := sc.Scan()
+	for more {
+		line := bytes.Clone(sc.Bytes())
+		more = sc.Scan()
+		if !more && cutOff && sc.Err() == nil {
+			return evs, st, ErrCutOff
+		}
 		var e Event
 		if err := json.Unmarshal(line, &e); err != nil {
 			return evs, st, fmt.Errorf("%w at line %d: unreadable (%v)", ErrBroken, st.Lines+1, err)
@@ -223,23 +242,23 @@ func ReadFile(path string) ([]Event, FileState, error) {
 	if err := sc.Err(); err != nil {
 		return evs, st, fmt.Errorf("%w after line %d: %v", ErrBroken, st.Lines, err)
 	}
-	if fi, err := f.Stat(); err == nil && fi.Size() > 0 {
-		last := make([]byte, 1)
-		if _, err := f.ReadAt(last, fi.Size()-1); err == nil && last[0] != '\n' {
-			return evs, st, fmt.Errorf("%w: last line is incomplete (interrupted write?)", ErrBroken)
-		}
-	}
 	return evs, st, nil
 }
 
 // Files lists the log files under dir (relative, forward slashes, sorted).
 func Files(dir string) ([]string, error) {
+	// WalkDir does not follow a link given as the root: resolve it, or a
+	// linked log folder would read as empty.
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, err
+	}
 	var out []string
-	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() && d.Name() == checkpointDir {
+		if d.IsDir() && d.Name() == checkpointDir && filepath.Dir(p) == dir {
 			return filepath.SkipDir
 		}
 		if !d.IsDir() && strings.HasSuffix(p, Ext) {
@@ -259,6 +278,8 @@ func Files(dir string) ([]string, error) {
 type Problem struct {
 	File string `json:"file"`
 	What string `json:"what"`
+	// Minor: an interrupted run's unfinished last line. Reported, not an alarm.
+	Minor bool `json:"minor,omitempty"`
 }
 
 // ReadAll checks every log file under dir and returns all readable events
@@ -279,7 +300,7 @@ func ReadAll(dir string) ([]Event, map[string]FileState, []Problem, error) {
 		st.Name = n
 		states[n] = st
 		if err != nil {
-			problems = append(problems, Problem{n, err.Error()})
+			problems = append(problems, Problem{n, err.Error(), errors.Is(err, ErrCutOff)})
 		}
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].Time < all[j].Time })

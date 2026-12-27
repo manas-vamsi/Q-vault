@@ -49,7 +49,7 @@ const usage = `qvault - quantum-safe document sealing
   (lock also takes -sign qvault.key; unlock takes -author qvault.pub)
 
   Activity log (on when QVAULT_AUDIT_DIR is set: every run records who, where, what):
-  qvault audit verify [-dir D] [-pub qvault.pub] [-tsa-roots certs/]
+  qvault audit verify [-dir D] [-pub qvault.pub] [-tsa-roots certs/] [-chain qvault-audit.chain]
                                                        check no log line or file was edited, cut or deleted
   qvault audit checkpoint [-dir D] [-key qvault.key] -tsa URL
                                                        seal how far every log file has got (run regularly)

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -37,7 +38,7 @@ func startAudit(cmd string, args []string) error {
 	}
 	l, err := audit.Open(dir, time.Now())
 	if err == nil {
-		err = l.Write(audit.Event{Action: cmd, Target: strings.Join(args, " "), Result: "started"})
+		err = l.Write(audit.Event{Action: cmd, Target: redact(strings.Join(args, " ")), Result: "started"})
 		if err == nil {
 			auditLog = l
 			return nil
@@ -49,6 +50,16 @@ func startAudit(cmd string, args []string) error {
 	fmt.Fprintf(os.Stderr, "warning: activity log (%s) can't be written: %v\n", auditDirEnv, err)
 	return nil
 }
+
+// secretsInArgs matches passwords people put in arguments: the user:password
+// part of a URL and a PKCS#11 pin-value. They must never reach the log.
+var secretsInArgs = regexp.MustCompile(`(://)[^/@\s]+@|(pin-value=)[^&;\s]*`)
+
+func redact(s string) string { return secretsInArgs.ReplaceAllString(s, "$1$2***") }
+
+// auditChainFile links every checkpoint seal. It is separate from the
+// document chain so that verify knows exactly how many checkpoints must exist.
+const auditChainFile = "qvault-audit.chain"
 
 // auditEvent records e if auditing is on. Its error must stop the action.
 func auditEvent(e audit.Event) error {
@@ -63,9 +74,9 @@ func finishAudit(cmd string, err error) {
 	if auditLog == nil {
 		return
 	}
-	e := audit.Event{Action: cmd, Target: strings.Join(os.Args[2:], " "), Result: audit.OK}
+	e := audit.Event{Action: cmd, Target: redact(strings.Join(os.Args[2:], " ")), Result: audit.OK}
 	if err != nil {
-		e.Result, e.Detail = audit.Fail, pdfcheck.Clean(err.Error())
+		e.Result, e.Detail = audit.Fail, redact(pdfcheck.Clean(err.Error()))
 	}
 	if werr := auditLog.Write(e); werr != nil {
 		fmt.Fprintln(os.Stderr, "warning:", werr)
@@ -100,16 +111,20 @@ func auditDirFlag(fs *flag.FlagSet) *string {
 	return fs.String("dir", os.Getenv(auditDirEnv), "activity log folder (default: $"+auditDirEnv+")")
 }
 
-// auditVerify checks every log file's chain, every checkpoint's seal, and
-// today's files against the latest checkpoint.
+// auditVerify checks every log file's chain, every checkpoint's seal, that no
+// checkpoint is missing, and the log files against every checkpoint.
 func auditVerify(args []string) error {
 	fs := flag.NewFlagSet("audit verify", flag.ExitOnError)
 	dir := auditDirFlag(fs)
 	pubPath := fs.String("pub", seal.PubKeyFile, "public key of the key that seals checkpoints")
 	tsaRoots := fs.String("tsa-roots", "", "folder of trusted timestamp-authority root certificates (default: system trust store)")
+	chain := fs.String("chain", "", "checkpoint chain (default: "+auditChainFile+" next to the public key)")
 	fs.Parse(args)
 	if *dir == "" {
 		return errors.New("audit verify needs -dir or " + auditDirEnv)
+	}
+	if *chain == "" {
+		*chain = filepath.Join(filepath.Dir(*pubPath), auditChainFile)
 	}
 	events, states, problems, err := audit.ReadAll(*dir)
 	if err != nil {
@@ -119,44 +134,86 @@ func auditVerify(args []string) error {
 	if err != nil {
 		return err
 	}
+	_, chainErr := os.Stat(*chain)
+	if len(cps) > 0 || chainErr == nil {
+		more, err := checkCheckpoints(cps, *pubPath, *tsaRoots, *chain)
+		if err != nil {
+			return err
+		}
+		problems = append(problems, more...)
+	}
+	problems = append(problems, audit.AgainstAll(*dir, cps)...)
 	covered := map[string]bool{}
-	if len(cps) > 0 {
-		pub, err := seal.LoadPublicKey(*pubPath)
-		if err != nil {
-			return err
-		}
-		roots, err := tsa.LoadRoots(*tsaRoots)
-		if err != nil {
-			return err
-		}
-		for _, cp := range cps {
-			proofs, _ := filepath.Glob(filepath.Join(cp.Folder, "proof", "*"+seal.ProofExt))
-			if len(proofs) != 1 {
-				problems = append(problems, audit.Problem{File: cp.File, What: "checkpoint has no seal (proof missing)"})
-				continue
-			}
-			if _, _, err := seal.VerifyFile(pub, cp.File, proofs[0], roots); err != nil {
-				problems = append(problems, audit.Problem{File: cp.File, What: "checkpoint seal INVALID: " + err.Error()})
-			}
-		}
-		latest := cps[len(cps)-1].Checkpoint
-		problems = append(problems, audit.Against(*dir, latest)...)
-		for _, f := range latest.Files {
+	for _, cp := range cps {
+		for _, f := range cp.Checkpoint.Files {
 			covered[f.Name] = true
 		}
 	}
+	bad := 0
 	for _, p := range problems {
-		fmt.Printf("PROBLEM  %s: %s\n", pdfcheck.Clean(p.File), pdfcheck.Clean(p.What))
+		label := "PROBLEM"
+		if p.Minor {
+			label = "NOTE   "
+		} else {
+			bad++
+		}
+		fmt.Printf("%s  %s: %s\n", label, pdfcheck.Clean(p.File), pdfcheck.Clean(p.What))
 	}
 	fmt.Printf("%d log files, %d events, %d checkpoints.\n", len(states), len(events), len(cps))
-	if newer := len(states) - len(covered); newer > 0 {
+	newer := 0
+	for name := range states {
+		if !covered[name] {
+			newer++
+		}
+	}
+	if newer > 0 {
 		fmt.Printf("%d log files are newer than the last checkpoint: run qvault audit checkpoint regularly.\n", newer)
 	}
-	if len(problems) > 0 {
-		return fmt.Errorf("activity log: %d problems (it was edited, cut or deleted; investigate)", len(problems))
+	if bad > 0 {
+		return fmt.Errorf("activity log: %d problems (it was edited, cut or deleted; investigate)", bad)
 	}
 	fmt.Println("Activity log intact.")
 	return nil
+}
+
+// checkCheckpoints verifies each checkpoint's seal and that the checkpoint
+// chain and the checkpoint folders match one to one: a removed checkpoint
+// (to hide what it proves) leaves a chain entry without a folder.
+func checkCheckpoints(cps []audit.SavedCheckpoint, pubPath, tsaRoots, chain string) ([]audit.Problem, error) {
+	pub, err := seal.LoadPublicKey(pubPath)
+	if err != nil {
+		return nil, err
+	}
+	roots, err := tsa.LoadRoots(tsaRoots)
+	if err != nil {
+		return nil, err
+	}
+	var problems []audit.Problem
+	rep, err := seal.VerifyChain(pub, chain, roots)
+	if err != nil {
+		return []audit.Problem{{File: chain, What: "checkpoint chain: " + err.Error()}}, nil
+	}
+	sealed := map[uint64]bool{}
+	for _, cp := range cps {
+		proofs, _ := filepath.Glob(filepath.Join(cp.Folder, "proof", "*"+seal.ProofExt))
+		if len(proofs) != 1 {
+			problems = append(problems, audit.Problem{File: cp.File, What: "checkpoint has no seal (proof missing)"})
+			continue
+		}
+		p, _, err := seal.VerifyFile(pub, cp.File, proofs[0], roots)
+		if err != nil {
+			problems = append(problems, audit.Problem{File: cp.File, What: "checkpoint seal INVALID: " + err.Error()})
+			continue
+		}
+		if p.Seal.Seq >= uint64(rep.Seals) || sealed[p.Seal.Seq] {
+			problems = append(problems, audit.Problem{File: cp.File, What: "checkpoint is not in the checkpoint chain (copied or forged?)"})
+		}
+		sealed[p.Seal.Seq] = true
+	}
+	if missing := rep.Seals - len(sealed); missing > 0 {
+		problems = append(problems, audit.Problem{File: chain, What: fmt.Sprintf("%d of %d sealed checkpoints are missing from the log folder (deleted?)", missing, rep.Seals)})
+	}
+	return problems, nil
 }
 
 // auditCheckpoint records how far every log file has got, and seals it.
@@ -166,13 +223,13 @@ func auditCheckpoint(args []string) error {
 	key := fs.String("key", seal.PrivKeyFile, "sealing key")
 	tsaURL := fs.String("tsa", "", "RFC 3161 Time-Stamp Authority URL")
 	tsaRoots := fs.String("tsa-roots", "", "folder of trusted timestamp-authority root certificates (default: system trust store)")
-	chain := fs.String("chain", "", "chain log (default: qvault.chain next to the key)")
+	chain := fs.String("chain", "", "checkpoint chain (default: "+auditChainFile+" next to the key)")
 	fs.Parse(args)
 	if *dir == "" || *tsaURL == "" {
 		return errors.New("audit checkpoint needs -dir (or " + auditDirEnv + ") and -tsa")
 	}
 	if *chain == "" {
-		*chain = filepath.Join(filepath.Dir(*key), chainFile)
+		*chain = filepath.Join(filepath.Dir(*key), auditChainFile)
 	}
 	k, err := loadSealPrivate(*key)
 	if err != nil {
@@ -182,16 +239,22 @@ func auditCheckpoint(args []string) error {
 	if err != nil {
 		return err
 	}
-	folder, cp, err := audit.WriteCheckpoint(*dir, time.Now())
+	tmp, cp, err := audit.WriteCheckpoint(*dir, time.Now())
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	opts := seal.Options{TSA: tsa.Client{URL: *tsaURL, Roots: roots}, ChainFile: *chain}
-	if _, err := seal.SealDir(ctx, k, folder, filepath.Join(folder, "proof"), opts); err != nil {
-		os.RemoveAll(folder) // an unsealed checkpoint would only confuse verify
+	if _, err := seal.SealDir(ctx, k, tmp, filepath.Join(tmp, "proof"), opts); err != nil {
+		os.RemoveAll(tmp)
 		return fmt.Errorf("seal checkpoint: %w", err)
+	}
+	// ponytail: a crash right here leaves a chain entry without a folder, and
+	// verify then reports a missing checkpoint (fails safe; needs a look).
+	folder, err := audit.Commit(tmp)
+	if err != nil {
+		return fmt.Errorf("list checkpoint: %w", err)
 	}
 	lines := 0
 	for _, f := range cp.Files {
@@ -230,22 +293,23 @@ func auditAlerts(args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(cps) > 0 {
-		problems = append(problems, audit.Against(*dir, cps[len(cps)-1].Checkpoint)...)
-	}
+	problems = append(problems, audit.AgainstAll(*dir, cps)...)
+	// Rules see every event (a burst may straddle the -since boundary); only
+	// the alerts are filtered by time.
+	cutoff := ""
 	if *since > 0 {
-		cutoff := time.Now().Add(-*since).UTC().Format(time.RFC3339Nano)
-		kept := events[:0]
-		for _, e := range events {
-			if e.Time >= cutoff {
-				kept = append(kept, e)
-			}
-		}
-		events = kept
+		cutoff = time.Now().Add(-*since).UTC().Format(time.RFC3339Nano)
 	}
-	alerts := append([]audit.Alert{}, audit.Alerts(events, r)...) // never nil: JSON must be [] when quiet
+	alerts := []audit.Alert{} // never nil: JSON must be [] when quiet
+	for _, a := range audit.Alerts(events, r) {
+		if a.Time >= cutoff {
+			alerts = append(alerts, a)
+		}
+	}
 	for _, p := range problems {
-		alerts = append(alerts, audit.Alert{Severity: "high", Rule: "log-tampered", What: p.File + ": " + p.What})
+		if !p.Minor {
+			alerts = append(alerts, audit.Alert{Severity: "high", Rule: "log-tampered", What: p.File + ": " + p.What})
+		}
 	}
 	if *asJSON {
 		b, _ := json.MarshalIndent(alerts, "", "  ")

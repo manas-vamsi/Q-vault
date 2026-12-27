@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -25,23 +26,34 @@ type Checkpoint struct {
 	Files   []FileState `json:"files"`
 }
 
-// WriteCheckpoint writes a checkpoint of dir's log files into a new folder
-// dir/checkpoints/<time>/ and returns that folder (to be sealed). Files whose
-// chain is broken are refused: sealing would bless the damage.
+// tmpPrefix marks a checkpoint folder that is not sealed yet.
+const tmpPrefix = ".tmp-"
+
+// WriteCheckpoint writes a checkpoint of dir's log files into a new,
+// not-yet-listed folder and returns it: seal it, then call Commit. A log
+// that is damaged, or that no longer matches an earlier checkpoint, is
+// refused: a new checkpoint would bless the damage.
 func WriteCheckpoint(dir string, now time.Time) (string, Checkpoint, error) {
 	_, states, problems, err := ReadAll(dir)
 	if err != nil {
 		return "", Checkpoint{}, err
 	}
-	if len(problems) > 0 {
-		return "", Checkpoint{}, fmt.Errorf("refusing to checkpoint a damaged log: %s: %s", problems[0].File, problems[0].What)
+	earlier, err := Checkpoints(dir)
+	if err != nil {
+		return "", Checkpoint{}, err
+	}
+	problems = append(problems, AgainstAll(dir, earlier)...)
+	for _, p := range problems {
+		if !p.Minor {
+			return "", Checkpoint{}, fmt.Errorf("refusing to checkpoint a damaged log: %s: %s", p.File, p.What)
+		}
 	}
 	cp := Checkpoint{Format: checkpointFormat, Created: now.UTC().Format(time.RFC3339Nano)}
 	for _, st := range states {
 		cp.Files = append(cp.Files, st)
 	}
 	sort.Slice(cp.Files, func(i, j int) bool { return cp.Files[i].Name < cp.Files[j].Name })
-	folder := filepath.Join(dir, checkpointDir, now.UTC().Format("20060102T150405.000000000Z"))
+	folder := filepath.Join(dir, checkpointDir, tmpPrefix+now.UTC().Format("20060102T150405.000000000Z"))
 	if err := os.MkdirAll(folder, 0o750); err != nil {
 		return "", Checkpoint{}, err
 	}
@@ -62,6 +74,13 @@ func WriteCheckpoint(dir string, now time.Time) (string, Checkpoint, error) {
 	return folder, cp, err
 }
 
+// Commit lists a sealed checkpoint folder (from WriteCheckpoint) and returns
+// its final path.
+func Commit(tmp string) (string, error) {
+	final := filepath.Join(filepath.Dir(tmp), strings.TrimPrefix(filepath.Base(tmp), tmpPrefix))
+	return final, os.Rename(tmp, final)
+}
+
 // SavedCheckpoint is a checkpoint found on disk, with its folder.
 type SavedCheckpoint struct {
 	Folder     string
@@ -80,7 +99,7 @@ func Checkpoints(dir string) ([]SavedCheckpoint, error) {
 	}
 	var out []SavedCheckpoint
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") { // unsealed or abandoned
 			continue
 		}
 		folder := filepath.Join(dir, checkpointDir, e.Name())
@@ -99,6 +118,22 @@ func Checkpoints(dir string) ([]SavedCheckpoint, error) {
 	return out, nil
 }
 
+// AgainstAll checks the log files against every checkpoint, not only the
+// latest: a later checkpoint must not hide what an earlier one proves.
+func AgainstAll(dir string, cps []SavedCheckpoint) []Problem {
+	var out []Problem
+	seen := map[string]bool{}
+	for i := len(cps) - 1; i >= 0; i-- {
+		for _, p := range Against(dir, cps[i].Checkpoint) {
+			if !seen[p.File] {
+				seen[p.File] = true
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
 // Against checks today's log files against a checkpoint.
 func Against(dir string, cp Checkpoint) []Problem {
 	var out []Problem
@@ -107,11 +142,11 @@ func Against(dir string, cp Checkpoint) []Problem {
 		ok, err := Matches(p, want)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
-			out = append(out, Problem{want.Name, "file was deleted after checkpoint " + cp.Created})
+			out = append(out, Problem{File: want.Name, What: "file was deleted after checkpoint " + cp.Created})
 		case err != nil:
-			out = append(out, Problem{want.Name, err.Error()})
+			out = append(out, Problem{File: want.Name, What: err.Error()})
 		case !ok:
-			out = append(out, Problem{want.Name, fmt.Sprintf("first %d lines changed or cut since checkpoint %s", want.Lines, cp.Created)})
+			out = append(out, Problem{File: want.Name, What: fmt.Sprintf("first %d lines changed or cut since checkpoint %s", want.Lines, cp.Created)})
 		}
 	}
 	return out

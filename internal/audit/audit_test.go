@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -72,9 +73,80 @@ func TestCutOffLastLine(t *testing.T) {
 	b, _ := os.ReadFile(l.Path())
 	os.WriteFile(l.Path(), b[:len(b)-10], 0o600)
 	_, st, err := ReadFile(l.Path())
-	if err == nil || st.Lines != 2 {
+	if !errors.Is(err, ErrCutOff) || st.Lines != 2 {
 		t.Fatalf("want the cut line reported after 2 good lines; got %d, %v", st.Lines, err)
 	}
+	// A crash must not stop checkpoints for ever: the good lines are covered.
+	cp := checkpoint(t, dir)
+	if len(cp.Files) != 1 || cp.Files[0].Lines != 2 {
+		t.Fatalf("checkpoint of an interrupted file: %+v", cp.Files)
+	}
+	if p := AgainstAll(dir, mustCheckpoints(t, dir)); len(p) != 0 {
+		t.Fatalf("interrupted file flagged against its own checkpoint: %v", p)
+	}
+}
+
+// checkpoint writes and lists a checkpoint (the seal is the CLI's job).
+func checkpoint(t testing.TB, dir string) Checkpoint {
+	t.Helper()
+	tmp, cp, err := WriteCheckpoint(dir, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := Checkpoints(dir); len(got) > 0 && got[len(got)-1].Checkpoint.Created == cp.Created {
+		t.Fatal("an unsealed checkpoint is already listed")
+	}
+	if _, err := Commit(tmp); err != nil {
+		t.Fatal(err)
+	}
+	return cp
+}
+
+func mustCheckpoints(t testing.TB, dir string) []SavedCheckpoint {
+	t.Helper()
+	cps, err := Checkpoints(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cps
+}
+
+// A later checkpoint must never hide what an earlier one proves.
+func TestNewCheckpointCannotBlessDeletion(t *testing.T) {
+	for _, damage := range []string{"delete", "cut"} {
+		t.Run(damage, func(t *testing.T) {
+			dir := t.TempDir()
+			a := writeN(t, dir, 5, Event{})
+			a.Close()
+			checkpoint(t, dir)
+			if damage == "delete" {
+				os.Remove(a.Path())
+			} else {
+				body, _ := os.ReadFile(a.Path())
+				os.WriteFile(a.Path(), []byte(strings.Join(strings.SplitAfter(string(body), "\n")[:2], "")), 0o600)
+			}
+			writeN(t, dir, 1, Event{}).Close() // life goes on
+			if _, _, err := WriteCheckpoint(dir, time.Now()); err == nil {
+				t.Fatal("a new checkpoint was written over a log that an earlier checkpoint proves damaged")
+			}
+			if p := AgainstAll(dir, mustCheckpoints(t, dir)); len(p) != 1 {
+				t.Fatalf("problems: %v", p)
+			}
+		})
+	}
+}
+
+// One over-long field must not make a line unreadable (that would block
+// every later checkpoint).
+func TestLongFieldsStayReadable(t *testing.T) {
+	dir := t.TempDir()
+	long := strings.Repeat("<", 30000) // "<" becomes 6 bytes in JSON
+	l := writeN(t, dir, 2, Event{Action: long, Target: long, Detail: long, Key: long})
+	l.Close()
+	if _, st, err := ReadFile(l.Path()); err != nil || st.Lines != 2 {
+		t.Fatalf("%d lines, %v", st.Lines, err)
+	}
+	checkpoint(t, dir)
 }
 
 func TestIdentityAndCut(t *testing.T) {
@@ -201,16 +273,13 @@ func TestCheckpointCatchesDeletionAndCuts(t *testing.T) {
 	a.Close()
 	b := writeN(t, dir, 5, Event{})
 	b.Close()
-	_, cp, err := WriteCheckpoint(dir, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
+	cp := checkpoint(t, dir)
 	if len(cp.Files) != 2 {
 		t.Fatalf("checkpoint has %d files", len(cp.Files))
 	}
-	saved, err := Checkpoints(dir)
-	if err != nil || len(saved) != 1 {
-		t.Fatalf("saved checkpoints: %d, %v", len(saved), err)
+	saved := mustCheckpoints(t, dir)
+	if len(saved) != 1 {
+		t.Fatalf("saved checkpoints: %d", len(saved))
 	}
 	if p := Against(dir, saved[0].Checkpoint); len(p) != 0 {
 		t.Fatalf("clean log flagged: %v", p)
@@ -234,8 +303,13 @@ func TestCheckpointCatchesDeletionAndCuts(t *testing.T) {
 	if len(p) != 2 || !strings.Contains(p[0].What+p[1].What, "deleted") || !strings.Contains(p[0].What+p[1].What, "changed or cut") {
 		t.Fatalf("want one cut and one deleted file, got %v", p)
 	}
-	// A damaged log is never blessed by a new checkpoint.
-	os.WriteFile(c.Path(), []byte("not json\n"), 0o600)
+}
+
+func TestDamagedLogIsNotCheckpointed(t *testing.T) {
+	dir := t.TempDir()
+	l := writeN(t, dir, 2, Event{})
+	l.Close()
+	os.WriteFile(l.Path(), []byte("not json\n"), 0o600)
 	if _, _, err := WriteCheckpoint(dir, time.Now()); err == nil {
 		t.Fatal("checkpointed a damaged log")
 	}
@@ -298,8 +372,19 @@ func TestFilesSkipsCheckpoints(t *testing.T) {
 	writeN(t, dir, 1, Event{}).Close()
 	os.MkdirAll(filepath.Join(dir, checkpointDir, "x"), 0o755)
 	os.WriteFile(filepath.Join(dir, checkpointDir, "x", "stray.log"), []byte("x"), 0o600)
+	// A day folder that happens to be called "checkpoints" deeper down is still read.
+	os.MkdirAll(filepath.Join(dir, "2026-01-01", checkpointDir), 0o755)
+	os.WriteFile(filepath.Join(dir, "2026-01-01", checkpointDir, "deep.log"), nil, 0o600)
 	names, err := Files(dir)
-	if err != nil || len(names) != 1 {
+	if err != nil || len(names) != 2 {
 		t.Fatalf("files: %v, %v", names, err)
+	}
+	// A log folder reached through a link must not read as empty.
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Skip("no symlinks here:", err)
+	}
+	if names, err := Files(link); err != nil || len(names) != 2 {
+		t.Fatalf("through a link: %v, %v", names, err)
 	}
 }
