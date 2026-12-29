@@ -11,7 +11,7 @@ COPY internal ./internal
 ARG VERSION=dev
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/qvault ./cmd/qvault
 
-FROM python:3.12-slim-bookworm
+FROM python:3.15-slim-bookworm
 COPY requirements.txt /tmp/requirements.txt
 RUN python -m venv /opt/pyhanko \
  && /opt/pyhanko/bin/pip install --no-cache-dir -r /tmp/requirements.txt \
