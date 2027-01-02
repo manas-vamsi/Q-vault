@@ -127,14 +127,16 @@ def create_app(env: Mapping[str, str] | None = None) -> FastAPI:
     def proofs_for(name: str) -> list[Path]:
         """Proof files for a sealed file, newest first. name is its path
         inside the sealed folder, e.g. "offer.pdf" or "2026/offer.pdf"."""
-        rel = Path(name.replace("\\", "/"))
-        if not name or rel.is_absolute() or ".." in rel.parts or len(name) > 1000:
+        name = name.replace("\\", "/")
+        if not name or len(name) > 1000 or ":" in name or name.startswith("/") or ".." in name.split("/"):
             raise HTTPException(400, "bad file name")
-        folder = (proofs / rel).parent.resolve()
-        if not folder.is_relative_to(proofs.resolve()):
+        base = os.path.realpath(proofs)
+        full = os.path.normpath(os.path.join(base, name))
+        if not full.startswith(base + os.sep):
             raise HTTPException(400, "bad file name")
-        found = [Path(p) for p in glob.glob(os.path.join(glob.escape(str(folder)), glob.escape(rel.name) + ".*.ers"))]
-        found = [p for p in found if PROOF_RE.fullmatch(p.name[len(rel.name):]) and p.is_file()]
+        folder, leaf = os.path.split(full)
+        found = [Path(p) for p in glob.glob(os.path.join(glob.escape(folder), glob.escape(leaf) + ".*.ers"))]
+        found = [p for p in found if PROOF_RE.fullmatch(p.name[len(leaf):]) and p.is_file()]
         return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
 
     def token_ok(request: Request) -> bool:
@@ -241,8 +243,8 @@ def create_app(env: Mapping[str, str] | None = None) -> FastAPI:
             raise HTTPException(413, "file too large")
         async with check_slots:
             with tempfile.TemporaryDirectory(prefix="qvault-check-") as tmp:
-                # Its own name, so the activity log shows which document was checked.
-                doc, size = Path(tmp) / Path(name.replace("\\", "/")).name, 0
+                # A fixed name: nothing the caller sent decides where this is written.
+                doc, size = Path(tmp) / "document", 0
                 with doc.open("wb") as f:
                     async for chunk in request.stream():
                         size += len(chunk)
