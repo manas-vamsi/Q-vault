@@ -176,6 +176,35 @@ With `QVAULT_AUDIT_DIR` set, every run records who ran it, on which machine, fro
 
 Details and limits: [docs/activity-log.md](docs/activity-log.md).
 
+### Dashboard and API
+
+A small web page and HTTP API that run on your own server, next to your files. They read the records `qvault` already writes and run the `qvault` program for every check; they hold no cryptography and no database.
+
+```bash
+pip install -r dashboard/requirements.txt
+export QVAULT_HOME=/srv/qvault            # the folder with qvault.pub, qvault.chain and qvault-proofs
+export QVAULT_AUDIT_DIR=/srv/qvault-log   # optional: shows the activity log and alerts
+python dashboard/app.py                   # http://127.0.0.1:8787, prints an access token
+```
+
+- The page shows how much is sealed, each batch, alerts and the activity log, and checks a document you pick against its proof.
+- Every API call needs the access token (`Authorization: Bearer ...`). Set your own with `QVAULT_API_TOKEN` (32 characters or more).
+- It listens on this machine only. To reach it from other machines, put your own HTTPS reverse proxy in front.
+- The page loads nothing from the internet.
+
+| Call | What it does |
+|---|---|
+| `GET /api/summary` | Documents sealed, batches, last seal time |
+| `GET /api/batches` | The register of batches, newest first |
+| `GET /api/proofs?name=offer.pdf` | Proof files held for a sealed file |
+| `PUT /api/verify?name=offer.pdf` | Send the file's bytes as the body; answers whether it matches its proof |
+| `GET /api/events` | Activity log, newest first (`user`, `action`, `result`, `limit`) |
+| `GET /api/alerts` | Suspicious patterns in the last 24 hours, from `qvault audit alerts` |
+| `POST /api/check/register`, `POST /api/check/log` | Full check of the chain, or of the activity log |
+| `POST /api/seal` | Seal a folder. Off unless `QVAULT_SEAL_FOLDERS` (a JSON list of named folders, e.g. `{"hr": "/srv/hr"}`) and `QVAULT_TSA_URL` are set; callers can pick only from that list |
+
+Limits: one shared access token and no user accounts or roles yet; the activity log records the account the dashboard runs as, not the person using the page; not yet in the Docker image.
+
 ### Key storage: key file, cloud KMS or HSM
 
 Private keys are passphrase-protected files by default (Argon2id + AES-256-GCM). For production, the sealing key's halves can live in **AWS KMS**, **Google Cloud KMS** or an on-premise **PKCS#11 3.2 HSM**, and Lock keys in AWS KMS. Keys never leave the key store, every signature it returns is verified before use, and the halves can be split across providers so that no single one can produce a seal.
@@ -251,6 +280,7 @@ Done:
 - [x] Local document scan for personal data and sensitive document types
 - [x] Offline browser verifier
 - [x] Tamper-evident activity log with sealed checkpoints and alerts
+- [x] Local dashboard and HTTP API (first version)
 
 Next:
 
@@ -259,7 +289,7 @@ Next:
 - [ ] Online revocation checks (OCSP/CRL) and full long-term validation of PDF signatures
 - [ ] Hash-tree renewal (RFC 4998 section 5.3) and scheduled renewal reminders
 - [ ] Connectors (Google Drive, Microsoft 365, Zoho and others)
-- [ ] Web dashboard
+- [ ] Dashboard user accounts and roles
 
 ## Standards
 

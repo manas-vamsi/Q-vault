@@ -54,6 +54,21 @@ jobs:
       - name: Browser verifier still builds
         run: GOOS=js GOARCH=wasm go build -o "$RUNNER_TEMP/verify.wasm" ./cmd/verifywasm
 
+  dashboard:
+    name: Dashboard and API
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: go build -o qvault ./cmd/qvault # the tests also run the real program
+      - run: pip install -r dashboard/requirements.txt pytest httpx
+      - run: python -m pytest dashboard -q
+
   docker:
     name: Docker image
     runs-on: ubuntu-latest

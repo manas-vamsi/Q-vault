@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Q-Vault dashboard</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<form id="gate" class="gate" hidden>
+  <h1>Q-Vault</h1>
+  <p>This dashboard runs on your own server. Paste the access token your administrator set.</p>
+  <label for="token">Access token</label>
+  <input id="token" type="password" autocomplete="off" required>
+  <p id="gate-error" class="bad" role="alert"></p>
+  <button type="submit">Open dashboard</button>
+</form>
+
+<div id="app" hidden>
+  <header>
+    <div>
+      <h1>Q-Vault</h1>
+      <p class="muted">Local dashboard. Everything on this page is read from this server.</p>
+    </div>
+    <div class="actions">
+      <span id="updated" class="muted"></span>
+      <button id="refresh" type="button">Refresh</button>
+      <button id="signout" type="button" class="quiet">Sign out</button>
+    </div>
+  </header>
+
+  <p id="error" class="banner bad" role="alert" hidden></p>
+
+  <main>
+    <section class="tiles" aria-label="Summary">
+      <div class="tile"><span class="label">Documents sealed</span><span id="t-documents" class="value">–</span></div>
+      <div class="tile"><span class="label">Batches</span><span id="t-batches" class="value">–</span></div>
+      <div class="tile"><span class="label">Last sealed</span><span id="t-last" class="value small">–</span></div>
+      <div class="tile"><span class="label">Alerts, last 24 hours</span><span id="t-alerts" class="value">–</span></div>
+      <div class="tile"><span class="label">Activity log</span><span id="t-log" class="value small">–</span></div>
+    </section>
+
+    <section>
+      <h2>Check a document</h2>
+      <p class="muted">Pick a file. It is compared with its proof on this server and is not kept.</p>
+      <form id="check-form" class="row">
+        <div>
+          <label for="check-file">Document</label>
+          <input id="check-file" type="file" required>
+        </div>
+        <div class="grow">
+          <label for="check-name">Name it was sealed under</label>
+          <input id="check-name" type="text" placeholder="offer-letter.pdf or 2026/offer-letter.pdf" required>
+        </div>
+        <button type="submit">Check</button>
+      </form>
+      <div id="check-result" class="result" role="status" hidden>
+        <strong id="check-verdict"></strong>
+        <pre id="check-output"></pre>
+      </div>
+    </section>
+
+    <section>
+      <h2>Alerts</h2>
+      <ul id="alerts" class="alerts"></ul>
+    </section>
+
+    <section>
+      <h2>Health checks</h2>
+      <p class="muted">These run the full checks. They can take a while on a large register.</p>
+      <div class="row">
+        <button id="check-register" type="button">Check the register of batches</button>
+        <button id="check-log" type="button">Check the activity log</button>
+      </div>
+      <div id="health-result" class="result" role="status" hidden>
+        <strong id="health-verdict"></strong>
+        <pre id="health-output"></pre>
+      </div>
+    </section>
+
+    <section id="seal-section" hidden>
+      <h2>Seal now</h2>
+      <form id="seal-form" class="row">
+        <div>
+          <label for="seal-folder">Folder</label>
+          <select id="seal-folder"></select>
+        </div>
+        <button type="submit">Seal this folder</button>
+      </form>
+      <div id="seal-result" class="result" role="status" hidden>
+        <strong id="seal-verdict"></strong>
+        <pre id="seal-output"></pre>
+      </div>
+    </section>
+
+    <section>
+      <h2>Sealed batches</h2>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Batch</th><th>Sealed at</th><th class="num">Documents</th><th>Fingerprint of the batch</th></tr></thead>
+          <tbody id="batches"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>Activity</h2>
+      <form id="filters" class="row">
+        <div>
+          <label for="f-user">Person</label>
+          <input id="f-user" type="text" placeholder="any">
+        </div>
+        <div>
+          <label for="f-action">Action</label>
+          <select id="f-action">
+            <option value="">Any</option>
+            <option>seal</option><option>verify</option><option>verify-chain</option><option>renew</option>
+            <option>lock</option><option>unlock</option><option>unlock-file</option><option>share</option>
+            <option>revoke</option><option>scan</option><option>keygen</option><option>lock-keygen</option>
+            <option>protect-key</option><option>publish</option><option>audit</option>
+          </select>
+        </div>
+        <div>
+          <label for="f-result">Result</label>
+          <select id="f-result">
+            <option value="">Finished</option><option value="ok">OK</option><option value="fail">Failed</option><option value="started">Started only</option>
+          </select>
+        </div>
+        <button type="submit">Show</button>
+      </form>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>When</th><th>Person</th><th>Machine</th><th>From</th><th>Action</th><th>On</th><th>Result</th></tr></thead>
+          <tbody id="events"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
